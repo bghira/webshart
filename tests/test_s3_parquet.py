@@ -809,6 +809,24 @@ def test_grouped_prefill_validates_window_bounds(tmp_path):
                 cursor.shard_at(1)
 
 
+def repeated_capture(tmp_path, count):
+    objects = capture(tmp_path)
+    contents = objects["parts/part.parquet"]
+    manifest_key = "catalog/manifest.jsonl"
+    descriptor_key = "combined/dataset.json"
+    row = json.loads(objects[manifest_key])
+    records = []
+    for index in range(count):
+        key = f"parts/{index:02d}.parquet"
+        objects[key] = contents
+        records.append(json.dumps({**row, "key": key}))
+    objects[manifest_key] = ("\n".join(records) + "\n").encode()
+    descriptor = json.loads(objects[descriptor_key])
+    descriptor["manifest_sha256"] = hashlib.sha256(objects[manifest_key]).hexdigest()
+    objects[descriptor_key] = json.dumps(descriptor).encode()
+    return objects, contents
+
+
 @pytest.mark.parametrize("order_options", [
     {},
     {"shuffle_seed": 42},
@@ -817,20 +835,7 @@ def test_grouped_prefill_validates_window_bounds(tmp_path):
 def test_sequential_prefill_refills_byte_budget_from_resume(tmp_path, order_options):
     import time
 
-    objects = capture(tmp_path)
-    contents = objects["parts/part.parquet"]
-    manifest_key = "catalog/manifest.jsonl"
-    descriptor_key = "combined/dataset.json"
-    row = json.loads(objects[manifest_key])
-    records = []
-    for index in range(20):
-        key = f"parts/{index:02d}.parquet"
-        objects[key] = contents
-        records.append(json.dumps({**row, "key": key}))
-    objects[manifest_key] = ("\n".join(records) + "\n").encode()
-    descriptor = json.loads(objects[descriptor_key])
-    descriptor["manifest_sha256"] = hashlib.sha256(objects[manifest_key]).hexdigest()
-    objects[descriptor_key] = json.dumps(descriptor).encode()
+    objects, contents = repeated_capture(tmp_path, 20)
     cache = tmp_path / "shards"
     with s3_server(objects) as (options, calls, _):
         loader = _open_single_shard_cache(options, cache, 8 * len(contents))
@@ -880,3 +885,53 @@ def test_sequential_prefill_refills_byte_budget_from_resume(tmp_path, order_opti
                 time.sleep(0.01)
             assert cursor.ready_range == (0, 0)
             assert loader.dataset.io_stats() == before
+
+
+def test_batch_prefill_retains_carried_shards_under_peer_eviction(tmp_path):
+    objects, contents = repeated_capture(tmp_path, 6)
+    cache = tmp_path / "shards"
+    budget = 2 * len(contents)
+    with s3_server(objects) as (options, calls, _):
+        loader = _open_single_shard_cache(options, cache, budget)
+        with loader.dataset.batch_prefill() as plan:
+            plan.update([4, 0, 4, 5])
+            plan.wait([0, 4])
+            keys = {f"parts/{i:02d}.parquet" for i in (4, 0)}
+            assert {k for _, k, _ in calls if k.startswith("parts/")} == keys
+            assert all(sum(m == "GET" and k == key and "range" not in h for m, k, h in calls) == 1 for key in keys)
+            files = set(cache.glob("*.parquet"))
+            assert len(files) == 2
+            with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
+                assert pool.submit(_read_cached_shard, options, cache, budget, 2).result(timeout=30) == b"first"
+                assert all(f.exists() for f in files)
+                plan.update([0, 5])
+                plan.wait([0, 5])
+                assert sum(f.exists() for f in files) == 1
+                # The older physical shard remains resident across the plan transition.
+                calls.clear()
+                assert [s.data for s in loader.load_samples([(5, 0), (0, 3), (5, 0)], metadata_fields=())] == [
+                    b"first", b"fourth", b"first"
+                ]
+                assert not any(k in {"parts/05.parquet", "parts/00.parquet"} for _, k, _ in calls)
+            assert len(list(cache.glob("*.parquet"))) == 2
+
+
+def test_remote_bucket_plan_matches_uncached_order_at_resume(tmp_path):
+    from webshart import BucketDataLoader
+
+    objects, contents = repeated_capture(tmp_path, 7)
+    opts = dict(shard_batch_size=1, batch_size=4, shuffle_seed=31)
+    with s3_server(objects) as (options, _, _):
+        def open_loader(name, limit):
+            ds = _open_single_shard_cache(options, tmp_path / name, 4 * len(contents)).dataset
+            return BucketDataLoader(ds, prefetch_max_bytes=limit, **opts)
+
+        with open_loader("control", 0) as control:
+            expected = [[(s.path, s.data) for s in batch] for batch in control.iter_batches()]
+        with open_loader("first-rank", 4 * len(contents)) as loader:
+            first = [(s.path, s.data) for s in loader.next_batch()]
+            assert first == expected[0]
+            state = json.loads(json.dumps(loader.state_dict()))
+        with open_loader("first-rank", 2 * len(contents)) as resumed:
+            resumed.load_state_dict(state)
+            assert [[(s.path, s.data) for s in batch] for batch in resumed.iter_batches()] == expected[1:]

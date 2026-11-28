@@ -813,6 +813,39 @@ construct a loader with the same dataset and options and call
 `load_state_dict(checkpoint)`. Samples retain their format-specific payload
 types. Metadata-only iteration skips payload reads.
 
+When lazy bucket iteration reads remote payloads, it plans whole-shard reads
+from the physical shard IDs of the current and next batch. A carried sample can
+therefore keep its shard leased across a change of group or a shuffle. After
+loading a batch, the loader releases leases that the next batch no longer needs.
+Looking ahead reads metadata without advancing the saved sample cursor.
+`prefetch_max_bytes` on `BucketDataLoader` limits the indexed shard bytes
+reserved for this iterator. Set it to zero to turn off payload read-ahead.
+
+Custom batch samplers can give either a TAR or a Parquet dataset their own
+physical shard order. For example, for a current batch using shards 10 and 12
+and a following batch using shards 12 and 4, retain shard 12 across the update.
+
+```python
+cursor = dataset.batch_prefill(max_bytes=2 * 1024**3)
+if cursor is not None:
+    with cursor:
+        cursor.update([10, 12, 12, 4])
+        cursor.wait([10, 12])
+        samples = loader.load_samples(current_refs)  # Parquet example
+        cursor.update([12, 4])
+```
+
+Each update replaces the plan. Duplicate IDs share a lease. Shards that fit
+are scheduled in next-use order up to the download parallelism. An in-flight
+download keeps its byte reservation until completion, even if its shard has
+left the plan. `wait(ids)` waits for the admitted subset and raises its download
+errors. Foreground reads still handle shards outside the plan. Local and
+uncached datasets return `None`. When multiple ranks share a directory, each
+can plan its own batches. The native cache coordinates downloads and eviction
+across processes. Divide the desired prefetch budget among those cursors using
+`max_bytes` or `prefetch_max_bytes`. Active reads can temporarily exceed the
+on-disk eviction target.
+
 Sequential consumers can call `cursor = dataset.sequential_prefill(active_shards=4)`
 after enabling the remote disk cache. At each window, call `cursor.advance(first_position)`
 with the start position in the read order. Pass the same `shuffle_seed` to

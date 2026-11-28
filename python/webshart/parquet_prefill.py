@@ -1,4 +1,4 @@
-"""Byte-bounded whole-shard read-ahead for a sequential Parquet consumer."""
+"""Byte-bounded whole-shard read-ahead for sequential and batch consumers."""
 
 import logging
 from pathlib import Path
@@ -188,3 +188,115 @@ class SequentialShardPrefill:
             done, running = wait(running, return_when=FIRST_COMPLETED)
             while done:
                 done.pop().result()
+
+
+class BatchShardPrefill:
+    """Read ahead by physical shard ID and keep leases for the latest batch plan."""
+
+    def __init__(self, count, budget, parallelism, shard_size, acquire, max_bytes=None):
+        from .parquet import _integer
+
+        self.count = count
+        self.budget = budget if max_bytes is None else min(budget, _integer(max_bytes, "max_bytes"))
+        self.parallelism = parallelism
+        self.shard_size = shard_size
+        self.acquire = acquire
+        self._pool = ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix="webshart-batch")
+        self._condition = Condition()
+        self._wanted = {}
+        self._running = {}
+        self._leases = {}
+        self._errors = {}
+        self._closed = False
+
+    def update(self, shards):
+        """Replace the plan with unique physical shard IDs in next-use order.
+
+        Only shards that fit the byte budget are prefetched. Readers can access
+        all other shards normally. Overlapping plans retain their shared leases.
+        """
+        with self._condition:
+            if self._closed:
+                raise RuntimeError("Batch prefill cursor is closed")
+            previous = self._wanted
+        sizes = {}
+        remaining = self.budget
+        for shard in dict.fromkeys(shards):
+            shard = index(shard)
+            if not 0 <= shard < self.count:
+                raise IndexError("Physical shard index is out of bounds")
+            if remaining:
+                size = previous.get(shard)
+                if size is None:
+                    size = self.shard_size(shard)
+                if size <= remaining:
+                    sizes[shard] = size
+                    remaining -= size
+        with self._condition:
+            if self._closed:
+                raise RuntimeError("Batch prefill cursor is closed")
+            self._wanted = sizes
+            for retained in (self._leases, self._errors):
+                for shard in retained.keys() - sizes.keys():
+                    del retained[shard]
+            self._schedule()
+            self._condition.notify_all()
+
+    def _schedule(self):
+        # A retired in-flight download keeps its reservation until it finishes.
+        reserved = sum(self._running.values()) + sum(self._wanted[i] for i in self._leases)
+        for shard, size in self._wanted.items():
+            if shard in self._running or shard in self._leases or shard in self._errors:
+                continue
+            if len(self._running) >= self.parallelism or reserved + size > self.budget:
+                break
+            self._running[shard] = size
+            reserved += size
+            self._pool.submit(self._download, shard)
+
+    def _download(self, shard):
+        error = None
+        try:
+            lease = self.acquire(shard)
+        except BaseException as exc:
+            lease = None
+            error = exc.with_traceback(None)
+        with self._condition:
+            del self._running[shard]
+            if shard in self._wanted:
+                if error is None:
+                    self._leases[shard] = lease
+                else:
+                    self._errors[shard] = error
+            del lease
+            self._schedule()
+            self._condition.notify_all()
+
+    def wait(self, shards):
+        """Wait for the planned subset of these shards, surfacing download errors."""
+        ids = set(shards)
+        with self._condition:
+            while True:
+                if self._closed:
+                    raise RuntimeError("Batch prefill cursor is closed")
+                missing = (ids & self._wanted.keys()) - self._leases.keys()
+                for shard in missing & self._errors.keys():
+                    raise self._errors[shard]
+                if not missing:
+                    return
+                self._condition.wait()
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            self._wanted = {}
+            self._leases.clear()
+            self._errors.clear()
+            self._condition.notify_all()
+        self._pool.shutdown(wait=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()

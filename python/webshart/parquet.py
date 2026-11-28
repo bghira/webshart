@@ -666,6 +666,7 @@ class ParquetDataset:
             raise ValueError("Use separate directories for source and repacked shards")
         self._repack_columns = None if image_columns is None else tuple(sorted(set(image_columns)))
         self._repacked_cache = _ParquetCache(str(location), cache_limit_gb, 1)
+        self._repacked_budget = int(cache_limit_gb * 1024**3)
 
     def _repack_key(self, index):
         url = self._source_repo.location(self._shard(index)["path"])
@@ -683,6 +684,20 @@ class ParquetDataset:
         original = self._file(index, payload=True).cache_shard(self._shard_cache)
         return self._repacked_cache.repacked_shard(
             key, lambda destination: _write_verified_shard(original.path, destination, self._repack_columns)
+        )
+
+    def batch_prefill(self, *, max_bytes=None):
+        """Prefetch and lease physical shards in a batch consumer's next-use order."""
+        if self._shard_cache is None or self._source_repo.local:
+            return None
+        from .parquet_prefill import BatchShardPrefill
+
+        _, budget, parallelism = self._prefill_settings
+        if self._repacked_cache is not None:
+            budget = min(budget, self._repacked_budget)
+        return BatchShardPrefill(
+            self.num_shards, budget, parallelism, lambda idx: self._shard(idx)["size"],
+            self._prefill_shard, max_bytes,
         )
 
     def sequential_prefill(
