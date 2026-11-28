@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict, deque
 from hashlib import sha256
+from itertools import chain, islice, tee
 from pathlib import Path
 import json
 import random
@@ -30,6 +31,7 @@ class BucketDataLoader:
         *,
         shuffle_seed=None,
         format="tar",
+        prefetch_max_bytes=None,
     ):
         from . import discover_dataset
 
@@ -69,6 +71,7 @@ class BucketDataLoader:
         self.seed = shuffle_seed
         self.max_file_size = max_file_size
         self.load_file_data = load_file_data
+        self.prefetch_max_bytes = None if prefetch_max_bytes is None else _integer(prefetch_max_bytes, "prefetch_max_bytes")
         self.prefill = None
         self.reset()
 
@@ -96,15 +99,18 @@ class BucketDataLoader:
         self.pending = defaultdict(deque)
         self.current = None
         self.refs = self._groups()
-        self.lookahead = next(self.refs, None)
+        self.lookahead = self._read_ref()
 
     def _groups(self, start=0, skip=0):
         size = (
             self.group if self.lazy_load and self.strategy != "fully_random" else max(1, self.count)
         )
+        counts = self.counts
+        revision, offset = self.group_revision, self.group_offset
+        prior = self.prior_counts
         for first in range(start, self.count, size):
-            self.group_start = first
-            self.prior_counts = dict(self.counts)
+            prior = counts
+            counts = prior.copy()
             rng = random.Random(f"{self.stream_seed}:{first}")
             digest = sha256()
             buckets = defaultdict(list)
@@ -119,8 +125,7 @@ class BucketDataLoader:
                     ]
                     digest.update(json.dumps([key, refs]).encode())
                     buckets[key].extend(refs)
-                    self.counts[key] += len(refs)
-                self.processed += 1
+                    counts[key] += len(refs)
             if self.strategy == "fully_random":
                 mixed = [(k, ref) for k in sorted(buckets) for ref in buckets[k]]
                 rng.shuffle(mixed)
@@ -130,19 +135,25 @@ class BucketDataLoader:
                     for k in sorted(buckets):
                         rng.shuffle(buckets[k])
                 ordered = ((k, ref) for k in sorted(buckets) for ref in buckets[k])
-            self.group_revision = digest.hexdigest()
-            for self.group_offset, item in enumerate(ordered):
-                if self.group_offset >= skip:
-                    yield item
+            revision = digest.hexdigest()
+            group = (first, revision, prior, counts, min(first + size, self.count))
+            for offset, item in enumerate(ordered):
+                if offset >= skip:
+                    yield group, offset, item
             skip = 0
-        self.group_start = None
+        yield (None, revision, prior, counts, self.count), offset, None
+
+    def _read_ref(self):
+        record = next(self.refs, None)
+        if record is None:
+            return None
+        group, self.group_offset, item = record
+        self.group_start, self.group_revision, self.prior_counts, self.counts, self.processed = group
+        return item
 
     def _open_prefill(self):
-        self.prefill_position = -1
-        if self.load_file_data and self.lazy_load and self.strategy != "fully_random":
-            self.prefill = self.dataset.sequential_prefill(
-                active_shards=self.group, shuffle_seed=self.seed
-            )
+        if self.load_file_data and self.lazy_load and self.strategy != "fully_random" and self.prefetch_max_bytes != 0:
+            self.prefill = self.dataset.batch_prefill(max_bytes=self.prefetch_max_bytes)
 
     def close(self):
         if self.prefill is not None:
@@ -209,21 +220,57 @@ class BucketDataLoader:
         if start is not None or self.pending:
             self._open_prefill()
         self.refs = iter(()) if start is None else self._groups(start, self.group_offset)
-        self.lookahead = next(self.refs, None)
+        self.lookahead = self._read_ref()
         if self.group_start != start or self.group_revision != state["revision"]:
             raise ValueError("Bucket membership changed since the checkpoint")
 
     def _pop(self):
         item = self.lookahead
-        self.lookahead = next(self.refs, None)
+        self.lookahead = self._read_ref()
         return item
 
-    def _load(self, refs):
-        if self.prefill is not None:
-            first = max(group for _, _, group in refs)
-            if first > self.prefill_position:
-                self.prefill.advance(first)
-                self.prefill_position = first
+    def _next_shards(self, size):
+        for rows in self.pending.values():
+            if len(rows) >= size:
+                return [shard for shard, _, _ in islice(rows, size)]
+        if self.lookahead is None:
+            rows = next(iter(self.pending.values()), ())
+            return [shard for shard, _, _ in rows]
+        if size == 1:
+            return [self.lookahead[1][0]]
+
+        # Plan from metadata only. _read_ref commits the saved frontier when the
+        # consumer later reads these same records from the other tee branch.
+        self.refs, preview = tee(self.refs)
+        additions = defaultdict(list)
+        for item in chain((self.lookahead,), (record[2] for record in preview)):
+            if item is None:
+                break
+            key, ref = item
+            additions[key].append(ref[0])
+            carried = self.pending.get(key, ())
+            if len(carried) + len(additions[key]) == size:
+                return [row[0] for row in carried] + additions[key]
+        key = next(iter(self.pending or additions))
+        return [row[0] for row in self.pending.get(key, ())] + additions[key]
+
+    def _load(self, refs, size):
+        if self.prefill is None:
+            return self._read_samples(refs)
+        current = [shard for shard, _, _ in refs]
+        try:
+            self.prefill.update(current)
+            upcoming = self._next_shards(size)
+            self.prefill.update(chain(current, upcoming))
+            self.prefill.wait(current)
+            samples = self._read_samples(refs)
+        except BaseException:
+            self.close()
+            raise
+        self.prefill.update(upcoming)
+        return samples
+
+    def _read_samples(self, refs):
         refs = [(shard, row) for shard, row, _ in refs]
         if self.parquet:
             if self.load_file_data:
@@ -253,7 +300,7 @@ class BucketDataLoader:
                     del self.pending[key]
             else:
                 key, ref = self._pop()
-            if samples := self._load([ref]):
+            if samples := self._load([ref], 1):
                 self.current = key
                 return samples[0]
         self.close()
@@ -274,7 +321,7 @@ class BucketDataLoader:
             refs = [rows.popleft() for _ in range(min(size, len(rows)))]
             if not rows:
                 del self.pending[key]
-            if samples := self._load(refs):
+            if samples := self._load(refs, size):
                 self.current = key
                 return samples
         self.close()

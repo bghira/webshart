@@ -1440,6 +1440,62 @@ struct TarShardLease {
     _guard: crate::dataloader::shard_cache::ShardLockGuard,
 }
 
+impl PyDiscoveredDataset {
+    fn shard_prefill(
+        &self,
+        py: Python,
+        order: Option<(usize, Option<u64>, usize, usize)>,
+        max_bytes: Option<u64>,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let Some(cache) = &self.inner.shard_cache else {
+            return Ok(None);
+        };
+        if !self.inner.is_remote {
+            return Ok(None);
+        }
+        // Sizing loads metadata mutably; downloads can run concurrently on another handle.
+        let sizes = Py::new(
+            py,
+            Self {
+                inner: self.inner.clone(),
+            },
+        )?;
+        let reads = Py::new(
+            py,
+            Self {
+                inner: self.inner.clone(),
+            },
+        )?;
+        let module = py.import("webshart.parquet_prefill")?;
+        let count = self.inner.num_shards();
+        let size = sizes.getattr(py, "_prefill_size")?;
+        let acquire = reads.getattr(py, "_prefill_acquire")?;
+        let cursor = match order {
+            Some((active, seed, group, prefix)) => module.getattr("tar_shard_prefill")?.call1((
+                count,
+                &cache.cache_dir,
+                cache.cache_limit_bytes,
+                cache.parallel_downloads,
+                size,
+                acquire,
+                active,
+                seed,
+                group,
+                prefix,
+            ))?,
+            None => module.getattr("BatchShardPrefill")?.call1((
+                count,
+                cache.cache_limit_bytes,
+                cache.parallel_downloads,
+                size,
+                acquire,
+                max_bytes,
+            ))?,
+        };
+        Ok(Some(cursor.unbind()))
+    }
+}
+
 #[pymethods]
 impl PyDiscoveredDataset {
     /// Permanently rename a top-level field in every file entry in the shard indexes.
@@ -1677,44 +1733,17 @@ impl PyDiscoveredDataset {
         group_size: usize,
         prefix_groups: usize,
     ) -> PyResult<Option<Py<PyAny>>> {
-        let Some(cache) = &self.inner.shard_cache else {
-            return Ok(None);
-        };
-        if !self.inner.is_remote {
-            return Ok(None);
-        }
-        // Sizing loads metadata mutably; downloads can run concurrently on another handle.
-        let sizes = Py::new(
+        self.shard_prefill(
             py,
-            Self {
-                inner: self.inner.clone(),
-            },
-        )?;
-        let reads = Py::new(
-            py,
-            Self {
-                inner: self.inner.clone(),
-            },
-        )?;
-        let create = py
-            .import("webshart.parquet_prefill")?
-            .getattr("tar_shard_prefill")?;
-        Ok(Some(
-            create
-                .call1((
-                    self.inner.num_shards(),
-                    &cache.cache_dir,
-                    cache.cache_limit_bytes,
-                    cache.parallel_downloads,
-                    sizes.getattr(py, "_prefill_size")?,
-                    reads.getattr(py, "_prefill_acquire")?,
-                    active_shards,
-                    shuffle_seed,
-                    group_size,
-                    prefix_groups,
-                ))?
-                .unbind(),
-        ))
+            Some((active_shards, shuffle_seed, group_size, prefix_groups)),
+            None,
+        )
+    }
+
+    /// Prefetch physical shards referenced by upcoming batches.
+    #[pyo3(signature = (*, max_bytes=None))]
+    fn batch_prefill(&self, py: Python, max_bytes: Option<u64>) -> PyResult<Option<Py<PyAny>>> {
+        self.shard_prefill(py, None, max_bytes)
     }
 
     #[pyo3(signature = (location, cache_limit_gb=25.0, parallel_downloads=4))]

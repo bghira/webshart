@@ -84,34 +84,108 @@ def test_bucket_formats_share_order_and_carry(datasets, strategy, lazy):
     assert read(datasets[0], 18) != expected
 
 
-def test_prefill_follows_consumed_groups_and_resume(datasets, monkeypatch):
-    from unittest.mock import Mock
+@pytest.mark.parametrize("dataset_index", [0, 1], ids=["tar", "parquet"])
+def test_prefill_tracks_physical_batch_shards_across_groups_and_resume(datasets, monkeypatch, dataset_index):
+    ds = datasets[dataset_index]
+    plans = []
 
-    order = list(webshart._webshart._shuffled_shard_order(7, 23))
-    for ds in datasets:
-        cursors = []
+    class Cursor:
+        def update(self, shards):
+            self.plan = list(dict.fromkeys(shards))
+            plans.append(self.plan)
 
-        def prefill(self, *, active_shards, shuffle_seed):
-            assert active_shards == 1 and shuffle_seed == 23
-            cursors.append(Mock())
-            return cursors[-1]
+        def wait(self, shards):
+            assert set(shards) <= set(self.plan)
 
-        monkeypatch.setattr(type(ds), "sequential_prefill", prefill)
-        with webshart.BucketDataLoader(
-            ds, batch_size=1, shard_batch_size=1, shuffle_seed=23
-        ) as loader:
-            for _ in range(8):
-                item = next(loader)
-                shard = int(bytes(item.data).split(b"-")[0])
-                assert cursors[-1].advance.call_args.args == (order.index(shard),)
-            checkpoint = json.loads(json.dumps(loader.state_dict()))
-            expected = [bytes(row.data) for row in loader]
-        with webshart.BucketDataLoader(
-            ds, batch_size=1, shard_batch_size=1, shuffle_seed=23
-        ) as resumed:
-            resumed.load_state_dict(checkpoint)
-            cursor = cursors[-1]
-            assert [bytes(row.data) for row in resumed] == expected
-            slots = [call.args[0] for call in cursor.advance.call_args_list]
-            assert slots == list(range(2, 7))
-            cursor.close.assert_called_once()
+        def close(self):
+            pass
+
+    monkeypatch.setattr(type(ds), "batch_prefill", lambda self, max_bytes: Cursor())
+    opts = dict(batch_size=4, shard_batch_size=1, shuffle_seed=23)
+    with webshart.BucketDataLoader(ds, prefetch_max_bytes=0, **opts) as baseline:
+        expected, checkpoints = [], []
+        for batch in baseline.iter_batches():
+            expected.append([bytes(x.data) for x in batch])
+            checkpoints.append(json.loads(json.dumps(baseline.state_dict())))
+
+    def shards(batch):
+        return [int(row.split(b"-")[0]) for row in batch]
+
+    for start in (0, 1, len(expected) - 1):
+        with webshart.BucketDataLoader(ds, **opts) as loader:
+            if start:
+                loader.load_state_dict(checkpoints[start - 1])
+            for i in range(start, len(expected)):
+                assert [bytes(x.data) for x in loader.next_batch()] == expected[i]
+                following = shards(expected[i + 1]) if i + 1 < len(expected) else []
+                assert plans[-2] == list(dict.fromkeys(shards(expected[i]) + following))
+                assert plans[-1] == list(dict.fromkeys(following))
+                assert json.loads(json.dumps(loader.state_dict())) == checkpoints[i]
+            assert loader.next_batch() is None
+
+    with webshart.BucketDataLoader(ds, **opts) as loader, webshart.BucketDataLoader(
+        ds, prefetch_max_bytes=0, **opts
+    ) as baseline:
+        for size in (4, 1, 3, 2):
+            loader.batch_size = baseline.batch_size = size
+            assert [s.data for s in loader.next_batch()] == [s.data for s in baseline.next_batch()]
+            assert next(loader).data == next(baseline).data
+            assert loader.state_dict() == baseline.state_dict()
+
+
+def test_batch_prefill_reserves_inflight_bytes_and_releases_retired_leases():
+    from threading import Event
+    from weakref import WeakValueDictionary
+    from webshart.parquet_prefill import BatchShardPrefill
+
+    started, finish = Event(), Event()
+    acquired = []
+    live = WeakValueDictionary()
+
+    class Lease:
+        pass
+
+    def acquire(shard):
+        if shard == 0:
+            started.set()
+            assert finish.wait(5)
+        acquired.append(shard)
+        lease = Lease()
+        live[shard] = lease
+        return lease
+
+    with BatchShardPrefill(4, 100, 2, [20, 10, 20, 31].__getitem__, acquire, 30) as cursor:
+        cursor.update([0, 3])
+        assert started.wait(5)
+        try:
+            cursor.update([1, 2, 3])
+            cursor.wait([1])
+            assert acquired == [1] and set(live) == {1}
+        finally:
+            finish.set()
+        cursor.wait([1, 2, 3])
+        assert set(live) == {1, 2}
+        cursor.update([2, 2])
+        assert set(live) == {2}
+    assert not live
+
+
+def test_batch_prefill_errors_follow_requested_shards():
+    from webshart.parquet_prefill import BatchShardPrefill
+
+    def acquire(shard):
+        if shard == 1:
+            raise OSError("failed test shard")
+        return object()
+
+    with BatchShardPrefill(4, 40, 2, lambda _: 10, acquire) as cursor:
+        cursor.update([0, 1])
+        cursor.wait([0])
+        with pytest.raises(OSError, match="failed test shard"):
+            cursor.wait([1])
+        cursor.update([0, 2])
+        cursor.wait([0, 2])
+        with pytest.raises(IndexError):
+            cursor.update([4])
+    with pytest.raises(RuntimeError, match="closed"):
+        cursor.wait([0])
