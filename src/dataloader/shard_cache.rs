@@ -246,7 +246,8 @@ impl ShardCache {
     ) -> Result<u64> {
         use futures::StreamExt;
 
-        if let Some(file) = crate::xet::resolve(url, token.as_deref()).await? {
+        let seat = crate::hub_tokens::resolve(token.as_deref(), url);
+        if let Some(file) = crate::xet::resolve(url, seat.as_deref()).await? {
             let size = crate::xet::client()?.download(&file, temp_path).await?;
             return Ok(size);
         }
@@ -257,7 +258,7 @@ impl ShardCache {
             .map_err(WebshartError::from)?;
 
         let mut request = client.get(url);
-        if let Some(token) = token {
+        if let Some(token) = seat.as_deref() {
             request = request.bearer_auth(token);
         }
 

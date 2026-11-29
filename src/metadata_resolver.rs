@@ -179,7 +179,7 @@ impl MetadataResolver {
     async fn load_remote_content(&self, url: &str) -> Result<String> {
         let mut request = self.client.get(url);
 
-        if let Some(token) = &self.hf_token {
+        if let Some(token) = crate::hub_tokens::resolve(self.hf_token.as_deref(), url) {
             request = request.bearer_auth(token);
         }
 
@@ -199,7 +199,7 @@ impl MetadataResolver {
     async fn check_remote_metadata(&self, url: &str) -> bool {
         let mut request = self.client.head(url);
 
-        if let Some(token) = &self.hf_token {
+        if let Some(token) = crate::hub_tokens::resolve(self.hf_token.as_deref(), url) {
             request = request.bearer_auth(token);
         }
 

@@ -88,7 +88,8 @@ pub(crate) async fn read_remote_range(
     if length == 0 {
         return Ok(Vec::new());
     }
-    if let Some(file) = crate::xet::resolve(url, token).await? {
+    let seat = crate::hub_tokens::resolve(token, url);
+    if let Some(file) = crate::xet::resolve(url, seat.as_deref()).await? {
         return crate::xet::client()?
             .read_range(&file, offset, length)
             .await;
@@ -100,7 +101,7 @@ pub(crate) async fn read_remote_range(
         .get(url)
         .header("Range", format!("bytes={offset}-{end}"))
         .timeout(Duration::from_secs(60));
-    if let Some(token) = token {
+    if let Some(token) = seat.as_deref() {
         request = request.bearer_auth(token);
     }
     let response = request.send().await?;

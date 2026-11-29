@@ -949,7 +949,9 @@ impl DatasetDiscovery {
                         format!("https://huggingface.co/api/datasets/{}/tree/main", repo_id);
                     let mut request = self.client.get(&root_url);
 
-                    if let Some(token) = &self.hf_token {
+                    if let Some(token) =
+                        crate::hub_tokens::resolve(self.hf_token.as_deref(), &root_url)
+                    {
                         request = request.bearer_auth(token);
                     }
 
@@ -1095,7 +1097,7 @@ impl DatasetDiscovery {
 
             let mut request = self.client.get(&api_url);
 
-            if let Some(token) = &self.hf_token {
+            if let Some(token) = crate::hub_tokens::resolve(self.hf_token.as_deref(), &api_url) {
                 request = request.bearer_auth(token);
             }
 
@@ -1239,7 +1241,7 @@ impl DatasetDiscovery {
         let api_url = format!("https://huggingface.co/api/datasets/{}", repo_id);
 
         let mut request = self.client.get(&api_url);
-        if let Some(token) = &self.hf_token {
+        if let Some(token) = crate::hub_tokens::resolve(self.hf_token.as_deref(), &api_url) {
             request = request.bearer_auth(token);
         }
 
@@ -1320,7 +1322,7 @@ impl DatasetDiscovery {
 
         let mut request = self.client.get(&api_url);
 
-        if let Some(token) = &self.hf_token {
+        if let Some(token) = crate::hub_tokens::resolve(self.hf_token.as_deref(), &api_url) {
             request = request.bearer_auth(token);
         }
 

@@ -2432,7 +2432,8 @@ impl PyTarDataLoader {
         let ranges =
             plan_remote_byte_ranges(&file_entries, self.config.max_file_size, chunk_size_bytes);
         let fetch_result: Result<Vec<(RemoteByteRange, Vec<u8>)>> = self.runtime.block_on(async {
-            if let Some(file) = crate::xet::resolve(&url, token.as_deref()).await? {
+            let seat = crate::hub_tokens::resolve(token.as_deref(), &url);
+            if let Some(file) = crate::xet::resolve(&url, seat.as_deref()).await? {
                 use futures::{stream, StreamExt, TryStreamExt};
                 let client = crate::xet::client()?;
                 return stream::iter(ranges)
@@ -2458,7 +2459,7 @@ impl PyTarDataLoader {
                     .header("Range", format!("bytes={}-{}", range.start, range.end - 1))
                     .timeout(Duration::from_secs(60));
 
-                if let Some(ref token) = token {
+                if let Some(token) = seat.as_deref() {
                     request = request.bearer_auth(token);
                 }
 

@@ -5,6 +5,7 @@ mod discovery;
 mod error;
 mod extract;
 mod field_rename;
+mod hub_tokens;
 mod jxl;
 mod jxl_codec;
 mod metadata;
@@ -36,6 +37,9 @@ fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
 #[pymodule]
 fn _webshart(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+
+    m.add_class::<hub_tokens::HubTokenPool>()?;
+    m.add_function(wrap_pyfunction!(hub_tokens::_hub_request_token, m)?)?;
 
     // Add Python classes
     m.add_class::<discovery::PyDatasetDiscovery>()?;

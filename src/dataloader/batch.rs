@@ -177,7 +177,7 @@ async fn read_file_remote(
         .header("Range", format!("bytes={}-{}", offset, offset + length - 1))
         .timeout(std::time::Duration::from_secs(60));
 
-    if let Some(token) = hf_token {
+    if let Some(token) = crate::hub_tokens::resolve(hf_token, tar_url) {
         request = request.bearer_auth(token);
     }
 
