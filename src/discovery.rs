@@ -1448,6 +1448,7 @@ impl PyDiscoveredDataset {
         py: Python,
         order: Option<(usize, Option<u64>, usize, usize)>,
         max_bytes: Option<u64>,
+        lookahead_windows: Option<usize>,
     ) -> PyResult<Option<Py<PyAny>>> {
         let Some(cache) = &self.inner.shard_cache else {
             return Ok(None);
@@ -1485,6 +1486,7 @@ impl PyDiscoveredDataset {
                 group,
                 prefix,
                 max_bytes,
+                lookahead_windows,
             ))?,
             None => module.getattr("BatchShardPrefill")?.call1((
                 count,
@@ -1727,7 +1729,7 @@ impl PyDiscoveredDataset {
         Ok(TarShardLease { _guard: guard })
     }
 
-    #[pyo3(signature = (*, active_shards=1, shuffle_seed=None, group_size=1, prefix_groups=0, max_bytes=None))]
+    #[pyo3(signature = (*, active_shards=1, shuffle_seed=None, group_size=1, prefix_groups=0, max_bytes=None, lookahead_windows=1))]
     #[allow(clippy::too_many_arguments)]
     fn sequential_prefill(
         &self,
@@ -1737,18 +1739,20 @@ impl PyDiscoveredDataset {
         group_size: usize,
         prefix_groups: usize,
         max_bytes: Option<u64>,
+        lookahead_windows: Option<usize>,
     ) -> PyResult<Option<Py<PyAny>>> {
         self.shard_prefill(
             py,
             Some((active_shards, shuffle_seed, group_size, prefix_groups)),
             max_bytes,
+            lookahead_windows,
         )
     }
 
     /// Prefetch physical shards referenced by upcoming batches.
     #[pyo3(signature = (*, max_bytes=None))]
     fn batch_prefill(&self, py: Python, max_bytes: Option<u64>) -> PyResult<Option<Py<PyAny>>> {
-        self.shard_prefill(py, None, max_bytes)
+        self.shard_prefill(py, None, max_bytes, None)
     }
 
     #[pyo3(signature = (location, cache_limit_gb=25.0, parallel_downloads=4))]

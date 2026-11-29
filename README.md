@@ -878,10 +878,18 @@ with the start position in the read order. Pass the same `shuffle_seed` to
 cursor's `ready_range` reports positions, and `cursor.shard_at(position)`
 returns the corresponding physical shard ID.
 
-Use `sequential_prefill(max_bytes=...)` to limit how many bytes are read ahead
-without reducing the on-disk cache capacity. Webshart always stages the current
-`active_shards` window if it fits the cache, so `max_bytes=0` stages only that
-window. When omitted, read-ahead uses the whole cache budget.
+By default, sequential prefill stages the active window and up to **one future
+window**. Each window spans `active_shards` positions in the chosen order.
+For example, with `active_shards=1`, advancing to position 7 can stage positions
+7 and 8. Set `lookahead_windows=0` to stage only the active window, or
+`lookahead_windows=None` to restore byte-budget-only read-ahead.
+
+`max_bytes` bounds read-ahead within this horizon. The active window can exceed
+`max_bytes` if it fits the disk cache. With no explicit byte limit the disk
+cache capacity applies. Consumers that schedule their own transfers can use
+`cursor.prefetch_positions(first)` to obtain the eligible positions, then map
+them to physical shards with `cursor.shard_at(position)` and apply their byte
+budget.
 
 For consumers that read windows of consecutive shards, use
 `dataset.sequential_prefill(shuffle_seed=42, group_size=4, prefix_groups=2)`.

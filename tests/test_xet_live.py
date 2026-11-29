@@ -4,6 +4,7 @@ import os
 import struct
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from itertools import islice
 from urllib.request import Request, urlopen
 
@@ -53,6 +54,13 @@ def test_native_sample_reader_batch_iteration_and_python_threads(remote_dataset)
     assert [entry.data for entry in entries] == [entry.data for entry in samples]
     reader = remote_dataset.open_shard(0)
     assert reader.read_sample(0) == samples[0].data
+
+
+def test_native_tar_prefetch_horizon(remote_dataset, tmp_path):
+    remote_dataset.enable_shard_cache(str(tmp_path))
+    for options, stop in [({}, 9), ({"lookahead_windows": 0}, 7), ({"lookahead_windows": 2}, 11)]:
+        with closing(remote_dataset.sequential_prefill(active_shards=2, **options)) as cursor:
+            assert cursor.prefetch_positions(5) == range(5, stop)
 
 
 def test_native_shard_cache_checksums_and_warm_reads(remote_dataset, tmp_path, capfd):

@@ -50,18 +50,16 @@ def shard_order(count, shuffle_seed, group_size, prefix_groups):
 
 
 def tar_shard_prefill(count, directory, budget, parallelism, shard_size, acquire,
-                      active_shards, shuffle_seed, group_size, prefix_groups, max_bytes):
-    from .parquet import _integer
-
+                      active_shards, shuffle_seed, group_size, prefix_groups, max_bytes, lookahead_windows):
     return SequentialShardPrefill(
         directory, budget, parallelism, shard_order(count, shuffle_seed, group_size, prefix_groups),
-        shard_size, acquire, _integer(active_shards, "active_shards", 1), max_bytes,
+        shard_size, acquire, active_shards, max_bytes, lookahead_windows,
     )
 
 
 class SequentialShardPrefill:
     def __init__(
-        self, directory, budget, parallelism, order, shard_size, acquire, active_shards, max_bytes=None
+        self, directory, budget, parallelism, order, shard_size, acquire, active_shards, max_bytes=None, lookahead_windows=1
     ):
         from .parquet import _integer
 
@@ -69,7 +67,8 @@ class SequentialShardPrefill:
         self.budget = budget
         self.max_bytes = None if max_bytes is None else _integer(max_bytes, "max_bytes")
         self.parallelism = parallelism
-        self.active_shards = active_shards
+        self.active_shards = _integer(active_shards, "active_shards", 1)
+        self.lookahead_windows = None if lookahead_windows is None else _integer(lookahead_windows, "lookahead_windows")
         self._order = order
         self.count = len(order)
         self.shard_size = shard_size
@@ -87,11 +86,19 @@ class SequentialShardPrefill:
             raise IndexError("Shard order position is out of bounds")
         return self._order[position]
 
-    def advance(self, first):
-        """Retire earlier shards and refill from this position in the order."""
+    def prefetch_positions(self, first):
+        """Read-order positions eligible for prefetch before applying byte limits."""
         first = index(first)
         if not 0 <= first <= self.count:
             raise IndexError("Shard order position is out of bounds")
+        stop = self.count
+        if self.lookahead_windows is not None:
+            stop = min(stop, first + self.active_shards * (1 + self.lookahead_windows))
+        return range(first, stop)
+
+    def advance(self, first):
+        """Retire earlier shards and refill from this position in the order."""
+        first = self.prefetch_positions(first).start
         with self.condition:
             if self.error is not None:
                 raise self.error
@@ -148,10 +155,10 @@ class SequentialShardPrefill:
                 while resident and resident[0][0] < first and resident[0][2].done():
                     used -= resident.popleft()[1]
                 if first != checked_first:
-                    active_end = min(self.count, first + self.active_shards)
+                    positions = self.prefetch_positions(first)
                     active_bytes = sum(
                         self.shard_size(self._order[position])
-                        for position in range(first, active_end)
+                        for position in positions[:self.active_shards]
                     )
                     fits = active_bytes <= self.budget
                     limit = self.budget if self.max_bytes is None else min(self.budget, max(active_bytes, self.max_bytes))
@@ -162,7 +169,7 @@ class SequentialShardPrefill:
                     next_shard = first
                 next_shard = max(next_shard, first)
                 while (
-                    fits and next_shard < self.count and len(running) < self.parallelism
+                    fits and next_shard < positions.stop and len(running) < self.parallelism
                 ):
                     shard = self._order[next_shard]
                     size = self.shard_size(shard)

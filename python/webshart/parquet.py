@@ -716,7 +716,7 @@ class ParquetDataset:
         )
 
     def sequential_prefill(
-        self, *, active_shards=1, shuffle_seed=None, group_size=1, prefix_groups=0, max_bytes=None
+        self, *, active_shards=1, shuffle_seed=None, group_size=1, prefix_groups=0, max_bytes=None, lookahead_windows=1
     ):
         """Read whole shards into the remote cache in physical or seeded order."""
         if self._shard_cache is None or self._source_repo.local:
@@ -732,8 +732,9 @@ class ParquetDataset:
             order,
             lambda index: self._shard(index)["size"],
             self._prefill_shard,
-            _integer(active_shards, "active_shards", 1),
+            active_shards,
             max_bytes,
+            lookahead_windows,
         )
 
     def io_stats(self):
