@@ -796,6 +796,7 @@ def test_grouped_prefill_validates_window_bounds(tmp_path):
             ({"group_size": 0}, "group_size"),
             ({"group_size": True}, "group_size"),
             ({"prefix_groups": -1}, "prefix_groups"),
+            ({"lookahead_windows": -1}, "lookahead_windows"),
             ({"group_size": 4, "prefix_groups": 2}, "prefix_groups"),
         ]:
             with pytest.raises(ValueError, match=error):
@@ -896,7 +897,9 @@ def test_sequential_read_ahead_leaves_disk_space_for_previously_read_shards(tmp_
     with s3_server(objects) as (options, calls, _):
         size = len(contents)
         loader = _open_single_shard_cache(options, cache, 8 * size)
-        with closing(loader.dataset.sequential_prefill(active_shards=2, max_bytes=ahead_shards * size)) as cursor:
+        with closing(loader.dataset.sequential_prefill(
+            active_shards=2, max_bytes=ahead_shards * size, lookahead_windows=None
+        )) as cursor:
             planned = min(8, max(2, ahead_shards))
             for first in (0, 2):
                 calls.clear()
@@ -915,6 +918,37 @@ def test_sequential_read_ahead_leaves_disk_space_for_previously_read_shards(tmp_
                 assert [sample.data for sample in batch] == [b"first", b"first"]
                 assert loader.dataset.io_stats() == before
                 assert len(list(cache.glob("*.parquet"))) == planned + 2
+
+
+@pytest.mark.parametrize("options,byte_shards,width", [
+    ({}, 20, 4),  # Two active shards and one future window.
+    ({"lookahead_windows": 0}, 20, 2),
+    ({"lookahead_windows": 2}, 20, 6),
+    ({"lookahead_windows": 2}, 3, 3),
+])
+def test_window_horizon_bounds_remote_gets_from_resume(tmp_path, options, byte_shards, width):
+    import time
+
+    objects, contents = repeated_capture(tmp_path, 20)
+    with s3_server(objects) as (connection, calls, _):
+        loader = _open_single_shard_cache(connection, tmp_path / "shards", 20 * len(contents))
+        with closing(loader.dataset.sequential_prefill(
+            active_shards=2, shuffle_seed=42, group_size=2, max_bytes=byte_shards * len(contents), **options
+        )) as cursor:
+            downloaded = set()
+            for first in (4, 6, 19, 20):
+                calls.clear()
+                cursor.advance(first)
+                stop = min(first + width, 20)
+                deadline = time.monotonic() + 10
+                while cursor.ready_range != (first, stop):
+                    assert cursor.error is None and time.monotonic() < deadline
+                    time.sleep(0.01)
+                horizon = 2 * (1 + options.get("lookahead_windows", 1))
+                assert cursor.prefetch_positions(first) == range(first, min(first + horizon, 20))
+                expected = {f"parts/{cursor.shard_at(i):02d}.parquet" for i in range(first, stop)}
+                assert {key for method, key, _ in calls if method == "GET"} == expected - downloaded
+                downloaded.update(expected)
 
 
 def test_batch_prefill_retains_carried_shards_under_peer_eviction(tmp_path):
