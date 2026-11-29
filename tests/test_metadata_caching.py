@@ -1,3 +1,5 @@
+import logging
+
 import pytest
 import tempfile
 import shutil
@@ -170,6 +172,22 @@ class TestMetadataCachingPythonAPI:
 
         stats2 = dataset2.get_cache_stats()
         assert stats2["cached_shards"] == cached_count
+
+    def test_cache_hit_is_a_debug_record(self, temp_cache_dir, temp_dataset_dir, caplog, capfd):
+        from webshart import DatasetDiscovery
+
+        def preload():
+            dataset = DatasetDiscovery().discover_local(temp_dataset_dir)
+            dataset.enable_metadata_cache(temp_cache_dir, init_shard_count=1)
+
+        preload()
+        for level in (logging.INFO, logging.DEBUG):
+            caplog.clear()
+            with caplog.at_level(level, logger="webshart.discovery"):
+                preload()
+            hits = [r for r in caplog.records if r.getMessage() == "Loaded metadata for shard-0000 from cache"]
+            assert [r.levelno for r in hits] == ([logging.DEBUG] if level == logging.DEBUG else [])
+            assert "Loaded metadata for" not in capfd.readouterr().out
 
     def test_clear_cache(self, temp_cache_dir, temp_dataset_dir):
         """Test clearing the cache"""

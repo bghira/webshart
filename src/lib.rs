@@ -35,7 +35,12 @@ fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
 
 /// A Python module implemented in Rust for fast webdataset shard reading
 #[pymodule]
-fn _webshart(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _webshart(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Keep an existing Rust logger when the module is initialized more than once.
+    let _ = pyo3_log::Logger::new(py, pyo3_log::Caching::Loggers)?
+        .filter(log::LevelFilter::Off)
+        .filter_target("webshart::discovery".into(), log::LevelFilter::Debug)
+        .install();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
 
     m.add_class::<hub_tokens::HubTokenPool>()?;

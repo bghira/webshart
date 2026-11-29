@@ -257,8 +257,8 @@ impl DiscoveredDataset {
 
         // Pre-load initial shards
         if init_shard_count > 0 {
-            println!(
-                "[webshart] Pre-loading {} shard metadata...",
+            log::debug!(
+                "Pre-loading {} shard metadata...",
                 init_shard_count.min(self.shards.len())
             );
             let count = init_shard_count.min(self.shards.len());
@@ -266,7 +266,7 @@ impl DiscoveredDataset {
             for i in 0..count {
                 match self.ensure_shard_metadata(i) {
                     Ok(_) => {
-                        println!("[webshart] Loaded metadata for shard {}/{}", i + 1, count);
+                        log::debug!("Loaded metadata for shard {}/{}", i + 1, count);
                     }
                     Err(e) => {
                         eprintln!(
@@ -318,7 +318,7 @@ impl DiscoveredDataset {
                 Ok(content) => {
                     match crate::metadata::parse_index_json(&content) {
                         Ok(metadata) => {
-                            println!("[webshart] Loaded metadata for {} from cache", shard_name);
+                            log::debug!("Loaded metadata for {} from cache", shard_name);
                             Some(metadata)
                         }
                         Err(e) => {
@@ -353,7 +353,7 @@ impl DiscoveredDataset {
             }
             let json = serde_json::to_string_pretty(metadata)?;
             fs::write(&cache_path, json)?;
-            println!("[webshart] Cached metadata for {}", shard_name);
+            log::debug!("Cached metadata for {}", shard_name);
         }
         Ok(())
     }
