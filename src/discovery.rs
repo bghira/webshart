@@ -1484,6 +1484,7 @@ impl PyDiscoveredDataset {
                 seed,
                 group,
                 prefix,
+                max_bytes,
             ))?,
             None => module.getattr("BatchShardPrefill")?.call1((
                 count,
@@ -1726,7 +1727,8 @@ impl PyDiscoveredDataset {
         Ok(TarShardLease { _guard: guard })
     }
 
-    #[pyo3(signature = (*, active_shards=1, shuffle_seed=None, group_size=1, prefix_groups=0))]
+    #[pyo3(signature = (*, active_shards=1, shuffle_seed=None, group_size=1, prefix_groups=0, max_bytes=None))]
+    #[allow(clippy::too_many_arguments)]
     fn sequential_prefill(
         &self,
         py: Python,
@@ -1734,11 +1736,12 @@ impl PyDiscoveredDataset {
         shuffle_seed: Option<u64>,
         group_size: usize,
         prefix_groups: usize,
+        max_bytes: Option<u64>,
     ) -> PyResult<Option<Py<PyAny>>> {
         self.shard_prefill(
             py,
             Some((active_shards, shuffle_seed, group_size, prefix_groups)),
-            None,
+            max_bytes,
         )
     }
 

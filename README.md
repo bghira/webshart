@@ -878,6 +878,11 @@ with the start position in the read order. Pass the same `shuffle_seed` to
 cursor's `ready_range` reports positions, and `cursor.shard_at(position)`
 returns the corresponding physical shard ID.
 
+Use `sequential_prefill(max_bytes=...)` to limit how many bytes are read ahead
+without reducing the on-disk cache capacity. Webshart always stages the current
+`active_shards` window if it fits the cache, so `max_bytes=0` stages only that
+window. When omitted, read-ahead uses the whole cache budget.
+
 For consumers that read windows of consecutive shards, use
 `dataset.sequential_prefill(shuffle_seed=42, group_size=4, prefix_groups=2)`.
 This keeps the first two groups (eight shards) in physical order, shuffles the

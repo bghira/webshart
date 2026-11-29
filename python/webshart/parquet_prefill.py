@@ -50,21 +50,24 @@ def shard_order(count, shuffle_seed, group_size, prefix_groups):
 
 
 def tar_shard_prefill(count, directory, budget, parallelism, shard_size, acquire,
-                      active_shards, shuffle_seed, group_size, prefix_groups):
+                      active_shards, shuffle_seed, group_size, prefix_groups, max_bytes):
     from .parquet import _integer
 
     return SequentialShardPrefill(
         directory, budget, parallelism, shard_order(count, shuffle_seed, group_size, prefix_groups),
-        shard_size, acquire, _integer(active_shards, "active_shards", 1),
+        shard_size, acquire, _integer(active_shards, "active_shards", 1), max_bytes,
     )
 
 
 class SequentialShardPrefill:
     def __init__(
-        self, directory, budget, parallelism, order, shard_size, acquire, active_shards
+        self, directory, budget, parallelism, order, shard_size, acquire, active_shards, max_bytes=None
     ):
+        from .parquet import _integer
+
         self.directory = Path(directory)
         self.budget = budget
+        self.max_bytes = None if max_bytes is None else _integer(max_bytes, "max_bytes")
         self.parallelism = parallelism
         self.active_shards = active_shards
         self._order = order
@@ -146,13 +149,12 @@ class SequentialShardPrefill:
                     used -= resident.popleft()[1]
                 if first != checked_first:
                     active_end = min(self.count, first + self.active_shards)
-                    fits = (
-                        sum(
-                            self.shard_size(self._order[position])
-                            for position in range(first, active_end)
-                        )
-                        <= self.budget
+                    active_bytes = sum(
+                        self.shard_size(self._order[position])
+                        for position in range(first, active_end)
                     )
+                    fits = active_bytes <= self.budget
+                    limit = self.budget if self.max_bytes is None else min(self.budget, max(active_bytes, self.max_bytes))
                     checked_first = first
                 if not fits and not running:
                     resident.clear()
@@ -164,7 +166,7 @@ class SequentialShardPrefill:
                 ):
                     shard = self._order[next_shard]
                     size = self.shard_size(shard)
-                    if used + size > self.budget:
+                    if used + size > limit:
                         break
                     # The future owns the read lease until the consumer moves past it.
                     future = pool.submit(self.acquire, shard)
@@ -180,7 +182,7 @@ class SequentialShardPrefill:
                             "Sequential shard prefill holds %d shards (%d of %d bytes).",
                             len(resident),
                             used,
-                            self.budget,
+                            limit,
                         )
                         reported_full = True
                     self.condition.wait_for(lambda: self.stopped or self.first != first)

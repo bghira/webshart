@@ -887,6 +887,36 @@ def test_sequential_prefill_refills_byte_budget_from_resume(tmp_path, order_opti
             assert loader.dataset.io_stats() == before
 
 
+@pytest.mark.parametrize("ahead_shards", [0, 4, 20])
+def test_sequential_read_ahead_leaves_disk_space_for_previously_read_shards(tmp_path, ahead_shards):
+    import time
+
+    objects, contents = repeated_capture(tmp_path, 20)
+    cache = tmp_path / "shards"
+    with s3_server(objects) as (options, calls, _):
+        size = len(contents)
+        loader = _open_single_shard_cache(options, cache, 8 * size)
+        with closing(loader.dataset.sequential_prefill(active_shards=2, max_bytes=ahead_shards * size)) as cursor:
+            planned = min(8, max(2, ahead_shards))
+            for first in (0, 2):
+                calls.clear()
+                cursor.advance(first)
+                deadline = time.monotonic() + 10
+                while cursor.ready_range != (first, first + planned):
+                    assert cursor.error is None and time.monotonic() < deadline
+                    time.sleep(0.01)
+                expected = range(first if not first else planned, first + planned)
+                assert {key for method, key, _ in calls if method == "GET"} == {
+                    f"parts/{index:02d}.parquet" for index in expected
+                }
+            if planned + 2 <= 8:
+                before = loader.dataset.io_stats()
+                batch = loader.load_samples([(0, 0), (2, 0)], metadata_fields=())
+                assert [sample.data for sample in batch] == [b"first", b"first"]
+                assert loader.dataset.io_stats() == before
+                assert len(list(cache.glob("*.parquet"))) == planned + 2
+
+
 def test_batch_prefill_retains_carried_shards_under_peer_eviction(tmp_path):
     objects, contents = repeated_capture(tmp_path, 6)
     cache = tmp_path / "shards"
