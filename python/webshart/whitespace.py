@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from PIL import Image, ImageChops, ImageOps
 from tqdm import tqdm
 
+from .hub import retry_hub_read
 from .optimize import _list_hub_files, _list_local_files, _normalize_prefix, _repo_path
 
 logger = logging.getLogger(__name__)
@@ -160,7 +161,8 @@ def _materialize(repo, filename, revision, token, cache_dir):
     from huggingface_hub import hf_hub_download
 
     return Path(
-        hf_hub_download(
+        retry_hub_read(
+            hf_hub_download,
             repo,
             filename,
             repo_type="dataset",
@@ -181,7 +183,9 @@ def scan_whitespace(args):
         from huggingface_hub import CommitOperationAdd, HfApi
 
         api = HfApi(token=token)
-        parent_commit = api.dataset_info(args.push_to_hub, revision=args.revision).sha
+        parent_commit = retry_hub_read(
+            api.dataset_info, args.push_to_hub, revision=args.revision
+        ).sha
         target_prefix = _normalize_prefix(args.path_in_repo)
     folder = _normalize_prefix(args.subfolder)
     source_rev = args.source_revision
@@ -206,9 +210,9 @@ def scan_whitespace(args):
     ):
         from huggingface_hub import HfApi
 
-        metadata_rev = (
-            HfApi(token=token).dataset_info(metadata, revision=metadata_rev).sha
-        )
+        metadata_rev = retry_hub_read(
+            HfApi(token=token).dataset_info, metadata, revision=metadata_rev
+        ).sha
 
     destination = Path(args.destination)
     totals = {"scanned": 0, "cropped": 0, "unreadable": 0}

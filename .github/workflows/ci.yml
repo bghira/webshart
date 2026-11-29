@@ -6,40 +6,71 @@ on:
   pull_request:
 
 jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+    - name: Build ABI3 wheel
+      run: |
+        python -m pip install 'maturin[patchelf]>=1.14.1,<2'
+        maturin build --profile dev --interpreter python --out dist
+
+    - name: Install optional JPEG XL tools
+      if: runner.os == 'Linux'
+      run: sudo apt-get update && sudo apt-get install -y libjxl-tools
+
+    - name: Run Rust tests
+      run: cargo test --lib
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: wheel-${{ matrix.os }}
+        path: dist/*-cp312-abi3-*.whl
+        if-no-files-found: error
+        retention-days: 1
+
   test:
+    needs: build
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
         python-version: ['3.12', '3.13', '3.14']
-    
+
     steps:
     - uses: actions/checkout@v4
-    
-    - name: Set up Python
-      uses: actions/setup-python@v5
+
+    - uses: actions/setup-python@v5
       with:
         python-version: ${{ matrix.python-version }}
-    
-    - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
-    
+
+    - uses: actions/download-artifact@v4
+      with:
+        name: wheel-${{ matrix.os }}
+        path: dist
+
     - name: Install optional JPEG XL tools
       if: runner.os == 'Linux'
       run: sudo apt-get update && sudo apt-get install -y libjxl-tools
 
-    - name: Install dependencies
+    - name: Install package and test dependencies
       run: |
-        python -m pip install --upgrade pip
-        pip install maturin[patchelf] pytest tqdm pyarrow
-    
-    - name: Build and install package
-      run: |
-        pip install -e ".[scan]"
-    
-    - name: Run Rust tests
-      run: cargo test --lib
+        wheel=(dist/*-cp312-abi3-*.whl)
+        python -m pip install pytest "${wheel[0]}[scan]"
 
     - name: Run Python tests
-      run: |
-        pytest tests/
+      run: python -m pytest tests/
