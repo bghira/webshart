@@ -597,6 +597,27 @@ This uses logical samples from `metadata.sample_range()` / `get_sample_by_index(
 
 ## Parquet Payloads With Custom Metadata
 
+To exclude Parquet rows while building aspect batches, pass a reusable metadata filter.
+This example requires a numeric watermark probability at or below 0.3. Omit the score
+limit on datasets without that measurement.
+
+```python
+rule = webshart.ParquetRowFilter(
+    max_p_watermark=0.3,
+    caption_exclude_substrings=["watermark", "stock photo"],
+)
+batches = webshart.BucketDataLoader(dataset, batch_size=16, row_filter=rule)
+```
+
+The same `row_filter` argument is available on `iter_samples_in_shard`,
+`list_samples_in_shard`, and `list_shard_sample_aspect_buckets`. With a field
+projection, only the extra metadata fields needed by the filter are read.
+Caption matching uses case-insensitive literal substrings in the effective
+caption column, including string values inside lists and objects. Missing captions
+contain no matching text. A configured score limit excludes missing, invalid,
+and out-of-range scores. Physical row IDs remain valid for direct reads.
+Changing the filter changes the bucket iterator’s checkpoint layout.
+
 For direct Parquet row access use `ParquetDataLoader`. For aspect batches use
 `BucketDataLoader` with a discovered TAR or Parquet dataset:
 

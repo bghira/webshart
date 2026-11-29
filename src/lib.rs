@@ -58,6 +58,7 @@ fn _webshart(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<parquet::PyParquetCache>()?;
     m.add_class::<jxl::DecodedJxlImage>()?;
     m.add_class::<jxl::JxlDecodeError>()?;
+    m.add_class::<parquet::ParquetRowFilter>()?;
     m.add_function(wrap_pyfunction!(parquet::_parquet_bucket_keys, m)?)?;
     m.add_class::<parquet::PyParquetFile>()?;
     m.add_class::<parquet::PyParquetRows>()?;

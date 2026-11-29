@@ -990,3 +990,76 @@ def test_load_samples_jxl_preserves_reconstructed_jpeg_pixels(tmp_path):
     assert isinstance(image, webshart.DecodedJxlImage)
     assert (image.width, image.height, image.mode) == (3, 2, "RGB")
     assert image.pixels == bytes((255, 3, 5, 0, 255, 0, 8, 0, 242, 255, 248, 0, 5, 255, 255, 237, 4, 243))
+
+
+def test_projected_row_filter_uses_aliases_overlays_and_physical_indices(tmp_path):
+    source = tmp_path / "source"
+    rows = [
+        dict(image=b"sample", prompt=caption, p_watermark=score, width=16, height=8)
+        for caption, score in [
+            ("ordinary", 0.3), ("Stock Photo", 0.1), ("ordinary", 0.4),
+            ("WATERmarked", 0.1), ("ordinary", None), ("stockXphoto", 0.3),
+        ]
+    ]
+    path = write_source(source, rows)
+    metadata = tmp_path / "metadata"
+    write_metadata(metadata, path, [{"source_row": 3, "prompt": "updated"}], columns={"captions": "prompt"})
+    loader = webshart.ParquetDataLoader(webshart.discover_parquet_dataset(str(source), metadata=str(metadata)))
+    rule = webshart.ParquetRowFilter(max_p_watermark=0.3, caption_exclude_substrings=["watermark", "stock photo", "stock.photo"])
+    for projection in (None, ["width"]):
+        entries = list(loader.iter_samples_in_shard(0, metadata_fields=projection, batch_size=2, row_filter=rule))
+        assert [entry["source_row"] for entry in entries] == [0, 3, 5]
+        if projection is not None:
+            assert all(not {"captions", "p_watermark", "image"} & entry.keys() for entry in entries)
+    result, = loader.list_shard_sample_aspect_buckets([0], metadata_fields=[], row_filter=rule)
+    assert [row["sample_idx"] for batch in result["buckets"].values() for row in batch] == [0, 3, 5]
+    assert len(loader.list_samples_in_shard(0)) == 6
+
+
+def test_row_filter_nested_text_invalid_scores_and_resume(tmp_path):
+    rule = webshart.ParquetRowFilter(max_p_watermark=0, caption_exclude_substrings=["watermark"])
+    assert rule.accepts({"p_watermark": 0, "captions": {"watermark": "clear"}})
+    assert not rule.accepts({"p_watermark": 0, "captions": ["fine", {"text": "Watermark"}]})
+    for score in (None, True, -1, float("nan"), "0", 0.01):
+        assert not rule.accepts({"p_watermark": score})
+    assert not rule.accepts({})
+    with pytest.raises(ValueError, match="max_p_watermark"):
+        webshart.ParquetRowFilter(max_p_watermark=True)
+    with pytest.raises(ValueError, match="nonempty"):
+        webshart.ParquetRowFilter(caption_exclude_substrings=[" "])
+    with pytest.raises(TypeError):
+        webshart.ParquetRowFilter(caption_exclude_substrings="watermark")
+
+    write_source(tmp_path)
+    dataset = webshart.discover_parquet_dataset(str(tmp_path))
+    filtered = webshart.BucketDataLoader(dataset, row_filter=webshart.ParquetRowFilter(caption_exclude_substrings=["two"]))
+    state = filtered.state_dict()
+    with pytest.raises(ValueError):
+        webshart.BucketDataLoader(dataset).load_state_dict(state)
+    assert sorted(sample.metadata["source_row"] for sample in filtered) == [0, 2]
+
+
+def test_filtered_source_scan_only_projects_metadata_from_requested_shard(tmp_path, monkeypatch):
+    rows = [
+        dict(image=b"image", prompt=text, width=8, height=8)
+        for text in ("first", "with WATERMARK", "third")
+    ]
+    write_source(tmp_path, rows)
+    write_source(tmp_path / "other", rows)
+    dataset = webshart.discover_parquet_dataset(str(tmp_path), caption_column="prompt")
+    loader = webshart.ParquetDataLoader(dataset)
+    requested = []
+    original = dataset._iter_source_metadata
+
+    def observe(shard_index, shard, fields):
+        requested.append((shard_index, fields))
+        return original(shard_index, shard, fields)
+
+    monkeypatch.setattr(dataset, "_iter_source_metadata", observe)
+    entries = loader.iter_samples_in_shard(
+        1, metadata_fields=["width"],
+        row_filter=webshart.ParquetRowFilter(caption_exclude_substrings=["watermark"]),
+    )
+    assert not requested
+    assert [entry["source_row"] for entry in entries] == [0, 2]
+    assert requested == [(1, {"width", "captions", "url_status", "stored_bytes", "stored_format"})]

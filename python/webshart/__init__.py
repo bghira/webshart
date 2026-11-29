@@ -40,6 +40,7 @@ from .optimize import DEFAULT_PAYLOAD_EXTENSIONS, optimize_dataset
 from .parquet import (
     ParquetDataset,
     ParquetDataLoader,
+    ParquetRowFilter,
     ParquetSample,
     discover_parquet_dataset,
 )
@@ -82,6 +83,7 @@ __all__ = [
     "optimize_dataset",
     "ParquetDataset",
     "ParquetDataLoader",
+    "ParquetRowFilter",
     "ParquetSample",
     "discover_parquet_dataset",
 ]
