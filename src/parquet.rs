@@ -13,7 +13,7 @@ use parquet::record::{Field, Row};
 use parquet::schema::types::{SchemaDescriptor, Type};
 use pyo3::exceptions::{PyIndexError, PyOSError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
@@ -645,6 +645,106 @@ pub fn _parquet_bucket_keys(
             })
             .collect()
     }))
+}
+
+/// Filter the effective metadata after capture aliases and sidecar overrides are resolved.
+#[pyclass(frozen)]
+pub struct ParquetRowFilter {
+    #[pyo3(get)]
+    max_p_watermark: Option<f64>,
+    #[pyo3(get)]
+    caption_exclude_substrings: Vec<String>,
+    patterns: regex::RegexSet,
+}
+
+fn caption_matches(value: &Bound<'_, PyAny>, patterns: &regex::RegexSet) -> PyResult<bool> {
+    if let Ok(text) = value.cast::<PyString>() {
+        return Ok(patterns.is_match(text.to_str()?));
+    }
+    if let Ok(values) = value.cast::<PyList>() {
+        for child in values.iter() {
+            if caption_matches(&child, patterns)? {
+                return Ok(true);
+            }
+        }
+    } else if let Ok(values) = value.cast::<PyDict>() {
+        for (_, child) in values.iter() {
+            if caption_matches(&child, patterns)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[pymethods]
+impl ParquetRowFilter {
+    #[new]
+    #[pyo3(signature = (*, max_p_watermark=None, caption_exclude_substrings=None))]
+    fn new(
+        max_p_watermark: Option<&Bound<'_, PyAny>>,
+        caption_exclude_substrings: Option<Vec<String>>,
+    ) -> PyResult<Self> {
+        let maximum = max_p_watermark
+            .map(|value| {
+                value
+                    .extract::<f64>()
+                    .ok()
+                    .filter(|x| !value.is_instance_of::<PyBool>() && (0.0..=1.0).contains(x))
+                    .ok_or_else(|| {
+                        PyValueError::new_err("max_p_watermark must be a number between 0 and 1")
+                    })
+            })
+            .transpose()?;
+        let terms = caption_exclude_substrings.unwrap_or_default();
+        if terms.iter().any(|term| term.trim().is_empty()) {
+            return Err(PyValueError::new_err(
+                "caption exclusion terms must be nonempty",
+            ));
+        }
+        let patterns = regex::RegexSetBuilder::new(terms.iter().map(|term| regex::escape(term)))
+            .case_insensitive(true)
+            .build()
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self {
+            max_p_watermark: maximum,
+            caption_exclude_substrings: terms,
+            patterns,
+        })
+    }
+
+    #[getter]
+    fn fields(&self) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        if self.max_p_watermark.is_some() {
+            fields.push("p_watermark");
+        }
+        if !self.patterns.is_empty() {
+            fields.push("captions");
+        }
+        fields
+    }
+
+    fn accepts(&self, row: &Bound<'_, PyDict>) -> PyResult<bool> {
+        if let Some(maximum) = self.max_p_watermark {
+            let score = row.get_item("p_watermark")?.and_then(|value| {
+                if value.is_instance_of::<PyBool>() {
+                    None
+                } else {
+                    value.extract::<f64>().ok()
+                }
+            });
+            if !score.is_some_and(|score| (0.0..=maximum).contains(&score)) {
+                return Ok(false);
+            }
+        }
+        if !self.patterns.is_empty() {
+            if let Some(captions) = row.get_item("captions")? {
+                return Ok(!caption_matches(&captions, &self.patterns)?);
+            }
+        }
+        Ok(true)
+    }
 }
 
 #[pyclass(name = "_ParquetCache")]

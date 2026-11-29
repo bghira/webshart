@@ -32,6 +32,7 @@ class BucketDataLoader:
         shuffle_seed=None,
         format="tar",
         prefetch_max_bytes=None,
+        row_filter=None,
     ):
         from . import discover_dataset
 
@@ -42,6 +43,9 @@ class BucketDataLoader:
         if sampling_strategy not in ("sequential", "random_within_buckets", "fully_random"):
             raise ValueError("Unknown bucket sampling_strategy")
         self.parquet = isinstance(dataset_or_path, ParquetDataset)
+        if row_filter is not None and not self.parquet:
+            raise ValueError("row_filter requires a Parquet dataset")
+        self.row_filter = row_filter
         self.dataset = dataset_or_path
         self.loader = (
             ParquetDataLoader(dataset_or_path)
@@ -116,7 +120,8 @@ class BucketDataLoader:
             buckets = defaultdict(list)
             for slot in range(first, min(first + size, self.count)):
                 shard = self.order[slot]
-                (info,) = self.loader.list_shard_sample_aspect_buckets([shard], **self.geometry)
+                options = {"row_filter": self.row_filter} if self.row_filter is not None else {}
+                (info,) = self.loader.list_shard_sample_aspect_buckets([shard], **self.geometry, **options)
                 for key, entries in sorted(info["buckets"].items()):
                     refs = [
                         (shard, row["sample_idx"], first)
@@ -175,7 +180,11 @@ class BucketDataLoader:
     def _layout(self):
         return [
             self.source_identity,
-            self.geometry,
+            self.geometry if self.row_filter is None else {
+                **self.geometry,
+                "max_p_watermark": self.row_filter.max_p_watermark,
+                "caption_exclude_substrings": self.row_filter.caption_exclude_substrings,
+            },
             self.strategy,
             self.group,
             self.lazy_load,

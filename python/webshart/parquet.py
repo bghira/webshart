@@ -25,6 +25,7 @@ from filelock import FileLock
 from ._webshart import (
     DecodedJxlImage,
     JxlDecodeError,
+    ParquetRowFilter,
     _ParquetFile,
     _hub_request_token,
     _ParquetCache,
@@ -1301,12 +1302,13 @@ class ParquetDataLoader:
         }
 
     def iter_samples_in_shard(
-        self, shard_index: int, *, metadata_fields=None, batch_size=256
+        self, shard_index: int, *, metadata_fields=None, batch_size=256, row_filter: ParquetRowFilter | None = None
     ):
         """Yield valid physical rows in capture order, with bounded batches for custom overlays."""
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
         shard = self.dataset.get_shard_info(shard_index)
+        filter_only = set()
         if metadata_fields is None:
             records = self.dataset._metadata(shard_index)
             rows = (
@@ -1315,6 +1317,9 @@ class ParquetDataLoader:
             )
         else:
             fields = {*metadata_fields, "url_status", "stored_bytes", "stored_format"}
+            if row_filter is not None:
+                filter_only = set(row_filter.fields) - fields
+                fields.update(filter_only)
             if "metadata_path" not in shard and self.dataset.metadata_mode != "replace":
                 rows = self.dataset._iter_source_metadata(shard_index, shard, fields)
             else:
@@ -1334,6 +1339,11 @@ class ParquetDataLoader:
                 "stored_bytes" in metadata and not metadata["stored_bytes"]
             ):
                 continue
+            if row_filter is not None:
+                if not row_filter.accepts(metadata):
+                    continue
+                for field in filter_only:
+                    metadata.pop(field, None)
             extension = "jxl" if metadata.get("stored_format") == "jxl" else "jpg"
             yield {
                 **metadata,
@@ -1343,10 +1353,10 @@ class ParquetDataLoader:
             }
 
     def list_samples_in_shard(
-        self, shard_index: int, *, metadata_fields=None
+        self, shard_index: int, *, metadata_fields=None, row_filter=None
     ) -> list[dict]:
         return list(
-            self.iter_samples_in_shard(shard_index, metadata_fields=metadata_fields)
+            self.iter_samples_in_shard(shard_index, metadata_fields=metadata_fields, row_filter=row_filter)
         )
 
     def list_shard_sample_aspect_buckets(
@@ -1358,6 +1368,7 @@ class ParquetDataLoader:
         target_resolution_multiple=64,
         round_to=2,
         metadata_fields=None,
+        row_filter=None,
     ) -> list[dict]:
         if metadata_fields is not None:
             metadata_fields = {*metadata_fields, "width", "height"}
@@ -1366,7 +1377,7 @@ class ParquetDataLoader:
             entries = [
                 entry
                 for entry in self.list_samples_in_shard(
-                    shard, metadata_fields=metadata_fields
+                    shard, metadata_fields=metadata_fields, row_filter=row_filter
                 )
                 if entry.get("width", 0)
                 and entry.get("height", 0)
