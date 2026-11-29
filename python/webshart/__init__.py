@@ -19,6 +19,7 @@ import argparse
 import os
 import sys
 import json
+from .hub import retry_hub_read
 from .cache_wait import CacheWaitContext, iter_with_cache_wait, next_with_cache_wait
 
 
@@ -69,6 +70,7 @@ __all__ = [
     "BatchOperations",
     "discover_datasets_batch",
     "read_files_batch",
+    "retry_hub_read",
     "CacheWaitContext",
     "iter_with_cache_wait",
     "next_with_cache_wait",

@@ -16,6 +16,7 @@ import urllib.request
 
 from tqdm import tqdm
 from webshart._webshart import MetadataExtractor
+from .hub import retry_hub_read
 
 
 Caption = Union[str, dict[str, Any]]
@@ -172,7 +173,8 @@ def _list_hub_files(
 ) -> tuple[list[SourceFile], str]:
     HfApi, _, _, _, _ = _require_hub()
     api = HfApi(token=token)
-    info = api.dataset_info(
+    info = retry_hub_read(
+        api.dataset_info,
         repo_id,
         revision=revision,
         token=token,
@@ -615,7 +617,8 @@ def _load_hub_state(
         token=token,
     ):
         return None
-    state_path = hf_hub_download(
+    state_path = retry_hub_read(
+        hf_hub_download,
         repo_id,
         state_repo_path,
         repo_type="dataset",
@@ -634,7 +637,8 @@ def _hub_file_exists(
     token: Optional[str],
 ) -> bool:
     try:
-        return api.file_exists(
+        return retry_hub_read(
+            api.file_exists,
             repo_id,
             path,
             repo_type="dataset",

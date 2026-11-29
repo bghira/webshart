@@ -623,6 +623,23 @@ Hub discovery requires `webshart[hub]`; payload decoding is native Rust and does
 not require PyArrow, `datasets`, or `hf_xet`. Hub payload ranges reuse webshart's
 native Xet transport, with HTTP Range for non-Xet files.
 
+Hub repository lookups and JSON metadata reads during Parquet discovery retry
+transient connection failures and HTTP 408, 429, 500, 502, 503, and 504. There
+are up to six attempts with jittered exponential backoff. A server-requested
+wait longer than 30 seconds returns the error to the caller.
+
+If your data loader reads pinned index files directly with the Hub SDK, use
+the same policy around each read:
+
+```python
+from huggingface_hub import hf_hub_download
+from webshart import retry_hub_read
+
+index_path = retry_hub_read(
+    hf_hub_download, repo_id, filename, repo_type="dataset", revision=commit_sha
+)
+```
+
 ### Counting Parquet image rows
 
 `len(dataset)` counts physical rows. Call

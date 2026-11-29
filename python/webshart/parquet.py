@@ -4,6 +4,7 @@ from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import wraps
+from http.client import IncompleteRead
 from itertools import accumulate
 import hashlib
 import json
@@ -31,6 +32,7 @@ from ._webshart import (
     _parquet_bucket_keys,
     _shuffled_shard_order,
 )
+from .hub import retry_hub_read
 from .url_images import URLImageError, URLImageOptions, URLImageClient
 
 MANIFEST = "webshart-parquet.json"
@@ -116,11 +118,12 @@ class _Repository:
                 ) from error
             api = HfApi(token=token, **({"endpoint": endpoint} if endpoint else {}))
             if repo_type == "dataset":
-                info = api.dataset_info(
-                    self.source, revision=revision, files_metadata=True
+                info = retry_hub_read(
+                    api.dataset_info, self.source, revision=revision, files_metadata=True
                 )
             else:
-                info = api.repo_info(
+                info = retry_hub_read(
+                    api.repo_info,
                     self.source,
                     repo_type=repo_type,
                     revision=revision,
@@ -168,6 +171,18 @@ class _Repository:
             Path(self.location(path)).stat().st_size if self.local else self.files[path]
         )
 
+    def _read_hub_json(self, path: str) -> bytes:
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        request = Request(self.location(path), headers=headers)
+        with build_opener(_SafeRedirect()).open(request, timeout=60) as response:
+            content = response.read(16 * 1024 * 1024 + 1)
+            if len(content) > 16 * 1024 * 1024:
+                raise ValueError("JSON metadata exceeds 16 MiB")
+            # A bounded HTTPResponse.read can return early on a broken connection.
+            if response.length:
+                raise IncompleteRead(content, response.length)
+        return content
+
     def _json_bytes(self, path: str, expected_hash: str | None = None) -> bytes:
         if self.size(path) > 16 * 1024 * 1024:
             raise ValueError(
@@ -178,13 +193,7 @@ class _Repository:
         elif self.local:
             content = Path(self.location(path)).read_bytes()
         else:
-            headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
-            with build_opener(_SafeRedirect()).open(
-                Request(self.location(path), headers=headers), timeout=60
-            ) as response:
-                content = response.read(16 * 1024 * 1024 + 1)
-            if len(content) > 16 * 1024 * 1024:
-                raise ValueError("JSON metadata exceeds 16 MiB")
+            content = retry_hub_read(self._read_hub_json, path)
         if expected_hash and hashlib.sha256(content).hexdigest() != expected_hash:
             raise ValueError("Metadata SHA-256 mismatch")
         return content
