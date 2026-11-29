@@ -26,6 +26,7 @@ from ._webshart import (
     DecodedJxlImage,
     JxlDecodeError,
     _ParquetFile,
+    _hub_request_token,
     _ParquetCache,
     _PrefetchIterator,
     _S3Store,
@@ -117,6 +118,9 @@ class _Repository:
                     "Hub Parquet discovery requires webshart[hub]"
                 ) from error
             api = HfApi(token=token, **({"endpoint": endpoint} if endpoint else {}))
+            if token and token.startswith("webshart-pool:"):
+                # False disables implicit login when the endpoint is outside the pool.
+                api.token = _hub_request_token(token, api.endpoint) or False
             if repo_type == "dataset":
                 info = retry_hub_read(
                     api.dataset_info, self.source, revision=revision, files_metadata=True
@@ -172,8 +176,10 @@ class _Repository:
         )
 
     def _read_hub_json(self, path: str) -> bytes:
-        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
-        request = Request(self.location(path), headers=headers)
+        url = self.location(path)
+        token = _hub_request_token(self.token, url)
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        request = Request(url, headers=headers)
         with build_opener(_SafeRedirect()).open(request, timeout=60) as response:
             content = response.read(16 * 1024 * 1024 + 1)
             if len(content) > 16 * 1024 * 1024:

@@ -477,11 +477,13 @@ def test_bounds_columns_corruption_and_concurrent_reads(tmp_path):
 
 
 @contextmanager
-def range_server(content, mode="range"):
+def range_server(content, mode="range", *, auth=None):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if auth is not None:
+                auth.append(self.headers.get("Authorization"))
             begin, end = self.headers["Range"].removeprefix("bytes=").split("-")
             begin, end = int(begin), int(end)
             requests.append((begin, end))
@@ -536,6 +538,22 @@ def test_remote_page_streaming_does_not_download_whole_column_chunk(tmp_path):
         assert reader.bytes_read < 500_000
         assert max(end - begin + 1 for begin, end in requests) <= 100_010
         assert reader.bytes_read < path.stat().st_size // 10
+
+
+def test_pooled_native_reads_rotate_only_on_the_hub(tmp_path):
+    path = write_source(tmp_path)
+    observed = []
+    with range_server(path.read_bytes(), auth=observed) as (url, _):
+        pool = webshart.HubTokenPool(["seat-a", "seat-b"], endpoint=url, start_index=1)
+        assert pool.token_for("https://cdn.example/data") is None
+        for _ in range(2):
+            assert _ParquetFile(url, size=path.stat().st_size, hf_token=pool.handle).info()
+        assert len(observed) >= 2
+        assert observed == [["Bearer seat-b", "Bearer seat-a"][i % 2] for i in range(len(observed))]
+        observed.clear()
+        foreign = webshart.HubTokenPool(["seat-c"])
+        assert _ParquetFile(url, size=path.stat().st_size, hf_token=foreign.handle).info()
+        assert observed and all(value is None for value in observed)
 
 
 @pytest.mark.parametrize("mode", ["ignore", "wrong"])

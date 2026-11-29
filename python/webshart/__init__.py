@@ -25,6 +25,7 @@ from .cache_wait import CacheWaitContext, iter_with_cache_wait, next_with_cache_
 
 from webshart._webshart import (
     __version__,
+    HubTokenPool,
     DatasetDiscovery,
     DiscoveredDataset,
     BatchOperations,
@@ -52,6 +53,7 @@ __all__ = [
     "scan_url_metadata",
     "upload_capture_queue",
     "__version__",
+    "HubTokenPool",
     "DatasetDiscovery",
     "DiscoveredDataset",
     "MetadataExtractor",

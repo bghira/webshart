@@ -640,6 +640,14 @@ index_path = retry_hub_read(
 )
 ```
 
+For parallel transfers using multiple authorized Hub seats, keep a
+`webshart.HubTokenPool(tokens, start_index=rank)` alive alongside the dataset
+and pass `hf_token=pool.handle` to discovery. The handle identifies the pool
+in the current process. Native TAR and Parquet reads take turns selecting a
+seat at the Hub origin. Xet keeps that seat for the transfer and uses its
+short-lived grant for CAS requests. Create a new pool in each spawned process.
+The optional `endpoint` argument sets the trusted Hub origin.
+
 ### Counting Parquet image rows
 
 `len(dataset)` counts physical rows. Call

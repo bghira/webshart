@@ -451,7 +451,7 @@ impl MetadataExtractor {
         let api_url = format!("https://huggingface.co/api/datasets/{}", repo_id);
         let mut request = self.client.get(&api_url);
 
-        if let Some(token) = &self.hf_token {
+        if let Some(token) = crate::hub_tokens::resolve(self.hf_token.as_deref(), &api_url) {
             request = request.bearer_auth(token);
         }
 
@@ -600,7 +600,7 @@ impl MetadataExtractor {
             .header("Accept-Encoding", "identity")
             .timeout(std::time::Duration::from_secs(600));
 
-        if let Some(token) = &hf_token {
+        if let Some(token) = crate::hub_tokens::resolve(hf_token.as_deref(), &shard.path) {
             request = request.bearer_auth(token);
         }
 
