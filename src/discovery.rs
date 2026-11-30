@@ -880,69 +880,24 @@ impl DatasetDiscovery {
         repo_id: &str,
         subfolder: Option<&str>,
     ) -> Result<DiscoveredDataset> {
-        let mut all_shards = Vec::new();
+        let source = match subfolder {
+            Some(folder) => format!("{repo_id}/{folder}"),
+            None => repo_id.to_string(),
+        };
+        log::debug!("Discovering TAR shards for {source}");
 
-        // Try to use the dataset info API first (no pagination needed)
-        if let Some(folder) = subfolder {
-            // Specific subfolder requested
-            println!("[webshart] Discovering shards in {}/{}", repo_id, folder);
-            match self
-                .discover_shards_from_dataset_info(repo_id, subfolder)
-                .await
-            {
-                Ok(shards) => {
-                    println!(
-                        "[webshart] Successfully discovered {} shards from dataset info",
-                        shards.len()
-                    );
-                    all_shards = shards;
-                }
-                Err(_) => {
-                    // Fall back to tree API
-                    println!("[webshart] Falling back to tree API for subfolder discovery");
-                    all_shards = self.discover_shards_in_folder(repo_id, subfolder).await?;
-                }
-            }
-        } else {
-            // No subfolder specified - discover all
-            println!("[webshart] Discovering all shards in {}", repo_id);
-            match self.discover_shards_from_dataset_info(repo_id, None).await {
-                Ok(shards) => {
-                    // Group by directory to show what was found
-                    let mut dirs: HashMap<String, usize> = HashMap::new();
-                    for shard in &shards {
-                        // Extract directory from path
-                        let path_parts: Vec<&str> = shard.tar_path.split('/').collect();
-                        let dir = if let Some(pos) = path_parts
-                            .iter()
-                            .position(|&p| p == "resolve" || p == "main")
-                        {
-                            if pos + 2 < path_parts.len() && path_parts[pos + 2].ends_with(".tar") {
-                                "root"
-                            } else if pos + 2 < path_parts.len() {
-                                path_parts[pos + 2]
-                            } else {
-                                "root"
-                            }
-                        } else {
-                            "unknown"
-                        };
-                        *dirs.entry(dir.to_string()).or_insert(0) += 1;
-                    }
-
-                    println!("[webshart] Found {} total shards:", shards.len());
-                    for (dir, count) in dirs.iter() {
-                        println!("  - {}: {} shards", dir, count);
-                    }
-
-                    all_shards = shards;
-                }
-                Err(e) => {
-                    println!(
-                        "[webshart] Dataset info API failed: {}, falling back to tree API",
-                        e
-                    );
-
+        let mut all_shards = match self
+            .discover_shards_from_dataset_info(repo_id, subfolder)
+            .await
+        {
+            Ok(shards) => shards,
+            Err(error) => {
+                log::debug!(
+                    "Dataset info lookup for {source} failed: {error}; trying the tree API"
+                );
+                if subfolder.is_some() {
+                    self.discover_shards_in_folder(repo_id, subfolder).await?
+                } else {
                     // Fall back to tree API with subdirectory discovery
                     // First, get the root directory listing
                     let root_url =
@@ -983,33 +938,23 @@ impl DatasetDiscovery {
                         }
                     }
 
-                    // If we have subdirectories, search each one
-                    if !subdirs.is_empty() {
-                        println!(
-                            "[webshart] Found {} subdirectories to search",
-                            subdirs.len()
-                        );
-
-                        for subdir in subdirs {
-                            println!("[webshart] Searching in {}/{}...", repo_id, subdir);
-                            if let Ok(shards) =
-                                self.discover_shards_in_folder(repo_id, Some(&subdir)).await
-                            {
-                                all_shards.extend(shards);
-                            }
+                    let mut shards = Vec::new();
+                    for subdir in subdirs {
+                        if let Ok(pairs) =
+                            self.discover_shards_in_folder(repo_id, Some(&subdir)).await
+                        {
+                            shards.extend(pairs);
                         }
                     }
-
-                    // Also check root if it has tar files
                     if has_root_tars {
-                        println!("[webshart] Searching in root directory...");
-                        if let Ok(shards) = self.discover_shards_in_folder(repo_id, None).await {
-                            all_shards.extend(shards);
+                        if let Ok(pairs) = self.discover_shards_in_folder(repo_id, None).await {
+                            shards.extend(pairs);
                         }
                     }
+                    shards
                 }
             }
-        }
+        };
 
         if all_shards.is_empty() {
             return Err(WebshartError::NoShardsFound);
@@ -1017,8 +962,6 @@ impl DatasetDiscovery {
 
         // Sort shards by name
         all_shards.sort_by(|a, b| a.name.cmp(&b.name));
-
-        println!("[webshart] Total discovered shards: {}", all_shards.len());
 
         // Fetch dataset size information from HF API
         let (cached_size, cached_files) = self
@@ -1033,6 +976,11 @@ impl DatasetDiscovery {
         } else {
             cached_files
         };
+
+        log::info!(
+            "Webshart discovered {} TAR shards in {source}",
+            all_shards.len()
+        );
 
         Ok(DiscoveredDataset {
             name: repo_id.to_string(),
@@ -1137,25 +1085,13 @@ impl DatasetDiscovery {
 
             page_count += 1;
 
-            // Debug pagination info
-            if has_more && next_cursor.is_some() {
-                println!(
-                    "[webshart] Page {}: fetched {} files, continuing...",
-                    page_count, files_in_page
-                );
-            } else {
-                println!(
-                    "[webshart] Page {}: fetched {} files (total: {})",
-                    page_count,
-                    files_in_page,
-                    all_files.len()
-                );
-            }
+            log::debug!(
+                "Fetched {files_in_page} files in Hub tree page {page_count} for {repo_id}/{} ({} total)",
+                subfolder.unwrap_or(""),
+                all_files.len()
+            );
 
             if !has_more || next_cursor.is_none() {
-                if page_count > 1 {
-                    println!("[webshart] Pagination complete after {} pages", page_count);
-                }
                 break;
             }
 
@@ -1223,10 +1159,10 @@ impl DatasetDiscovery {
             }
         }
 
-        println!(
-            "[webshart] Found {} shards in {}",
+        log::debug!(
+            "Matched {} TAR shard pairs in the Hub tree for {repo_id}/{}",
             shards.len(),
-            subfolder.unwrap_or("root")
+            subfolder.unwrap_or("")
         );
 
         Ok(shards)
@@ -1311,7 +1247,6 @@ impl DatasetDiscovery {
             });
         }
 
-        println!("[webshart] Matched {} shard pairs", shards.len());
         Ok(shards)
     }
 
@@ -1329,8 +1264,8 @@ impl DatasetDiscovery {
         let response = request.send().await?;
 
         if !response.status().is_success() {
-            println!(
-                "[webshart] Could not fetch dataset info: {}",
+            log::debug!(
+                "Could not fetch Hub dataset size for {repo_id}: {}",
                 response.status()
             );
             return Ok((None, None));
