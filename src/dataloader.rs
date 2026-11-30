@@ -15,6 +15,15 @@ use tokio::runtime::Runtime;
 
 type IndexedFileEntry = (usize, String, FileInfo);
 
+struct IndexedTarSample {
+    filename: String,
+    file_info: FileInfo,
+    txt_sidecar: Option<FileInfo>,
+    tar_path: String,
+    is_remote: bool,
+    token: Option<String>,
+}
+
 pub(crate) enum PathMatcher {
     Contains(String),
     Exact(String),
@@ -223,6 +232,33 @@ mod remote_range_tests {
     }
 
     #[test]
+    fn indexed_member_uses_one_cold_range_and_reads_a_warm_shard_locally() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = super::shard_cache::ShardCache::new(dir.path().to_owned(), 1.0, 1);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(cache.ensure_cache_dir()).unwrap();
+        let mut server = mockito::Server::new();
+        let remote = server
+            .mock("GET", "/s.tar")
+            .match_header("range", "bytes=4-6")
+            .with_status(206)
+            .with_header("content-range", "bytes 4-6/10")
+            .with_body("456")
+            .expect(1)
+            .create();
+        let url = format!("{}/s.tar", server.url());
+        let info = entry(0, 4, 3).2;
+        let read =
+            || super::read_indexed_member(&url, &info, true, None, Some(&cache), &runtime).unwrap();
+        assert_eq!(read(), b"456");
+        let shard = cache.get_cached_shard_path("s.tar");
+        assert!(!shard.exists());
+        std::fs::write(shard, b"0123abc789").unwrap();
+        assert_eq!(read(), b"abc");
+        remote.assert();
+    }
+
+    #[test]
     fn remote_ranges_split_large_physical_gaps_and_sort_by_offset() {
         let entries = vec![entry(0, 1_000, 100), entry(1, 0, 100), entry(2, 150, 100)];
 
@@ -271,7 +307,7 @@ pub use aspect_buckets::{
 pub use batch::{BatchIterable, BatchOperations, BatchResult, FileReadRequest, PyBatchOperations};
 use config::DataLoaderConfig;
 pub use entry_types::{create_tar_entry, PyTarFileEntry};
-use file_loading::{create_file_loader, file_http_client};
+use file_loading::{file_http_client, read_indexed_member};
 
 // Generate batch iterators using the macro
 impl_batch_iterator!(
@@ -1168,40 +1204,17 @@ impl PyTarDataLoader {
         load_sidecars: bool,
     ) -> PyResult<Option<PyTarFileEntry>> {
         py.detach(|| {
-            let mut dataset = self.dataset.lock().unwrap();
-            ensure_shard_metadata_with_retry(&mut dataset, shard_idx)?;
-
-            let shard = dataset.shards.get(shard_idx).ok_or_else(|| {
-                WebshartError::InvalidShardFormat(format!("Shard index {} out of range", shard_idx))
-            })?;
-
-            let metadata = shard.metadata.as_ref().ok_or_else(|| {
-                WebshartError::MetadataNotFound("Metadata not loaded".to_string())
-            })?;
-
-            let (filename, file_info) =
-                metadata.get_sample_by_index(sample_idx).ok_or_else(|| {
-                    WebshartError::InvalidShardFormat(format!(
-                        "Sample index {} out of range for shard {}",
-                        sample_idx, shard_idx
-                    ))
-                })?;
-            let txt_sidecar = metadata
-                .get_txt_sidecar_by_sample_index(sample_idx)
-                .map(|(_, file_info)| file_info);
-
-            let tar_path = shard.tar_path.clone();
-            let is_remote = dataset.is_remote;
-            let token = if is_remote {
-                dataset.get_hf_token()
-            } else {
-                None
-            };
-            drop(dataset);
-
-            if file_info.length > self.config.max_file_size {
+            let Some(IndexedTarSample {
+                filename,
+                file_info,
+                txt_sidecar,
+                tar_path,
+                is_remote,
+                token,
+            }) = self.indexed_sample(shard_idx, sample_idx)?
+            else {
                 return Ok(None);
-            }
+            };
 
             let data = if self.config.load_file_data {
                 self.load_single_file_data(&tar_path, &file_info, is_remote, token.clone())?
@@ -1240,37 +1253,17 @@ impl PyTarDataLoader {
         shard_idx: usize,
         sample_idx: usize,
     ) -> PyResult<Option<Py<PyAny>>> {
-        let mut dataset = self.dataset.lock().unwrap();
-        ensure_shard_metadata_with_retry(&mut dataset, shard_idx)?;
-
-        let shard = dataset.shards.get(shard_idx).ok_or_else(|| {
-            WebshartError::InvalidShardFormat(format!("Shard index {} out of range", shard_idx))
-        })?;
-        let metadata = shard
-            .metadata
-            .as_ref()
-            .ok_or_else(|| WebshartError::MetadataNotFound("Metadata not loaded".to_string()))?;
-        let (_filename, file_info) = metadata.get_sample_by_index(sample_idx).ok_or_else(|| {
-            WebshartError::InvalidShardFormat(format!(
-                "Sample index {} out of range for shard {}",
-                sample_idx, shard_idx
-            ))
-        })?;
-        let txt_sidecar = metadata
-            .get_txt_sidecar_by_sample_index(sample_idx)
-            .map(|(_, file_info)| file_info);
-        let tar_path = shard.tar_path.clone();
-        let is_remote = dataset.is_remote;
-        let token = if is_remote {
-            dataset.get_hf_token()
-        } else {
-            None
-        };
-        drop(dataset);
-
-        if file_info.length > self.config.max_file_size {
+        let Some(IndexedTarSample {
+            file_info,
+            txt_sidecar,
+            tar_path,
+            is_remote,
+            token,
+            ..
+        }) = self.indexed_sample(shard_idx, sample_idx)?
+        else {
             return Ok(None);
-        }
+        };
 
         let captions = self.load_caption_value(
             &tar_path,
@@ -1384,13 +1377,18 @@ impl PyTarDataLoader {
         shard_idx: usize,
         sample_idx: usize,
     ) -> PyResult<Option<Py<PyBytes>>> {
-        let Some(entry) = self.load_sample(py, shard_idx, sample_idx, true)? else {
-            return Ok(None);
-        };
-        Ok(entry
-            .json_data
-            .as_ref()
-            .map(|data| PyBytes::new(py, data).unbind()))
+        let data = py.detach(|| -> PyResult<_> {
+            let Some(sample) = self.indexed_sample(shard_idx, sample_idx)? else {
+                return Ok(None);
+            };
+            self.load_json_sidecar_bytes(
+                &sample.tar_path,
+                &sample.file_info,
+                sample.is_remote,
+                sample.token,
+            )
+        })?;
+        Ok(data.map(|bytes| PyBytes::new(py, &bytes).unbind()))
     }
 
     fn reset(&mut self) -> PyResult<()> {
@@ -1579,6 +1577,53 @@ impl PyTarDataLoader {
 }
 
 impl PyTarDataLoader {
+    fn indexed_sample(
+        &self,
+        shard_idx: usize,
+        sample_idx: usize,
+    ) -> PyResult<Option<IndexedTarSample>> {
+        let mut dataset = self.dataset.lock().unwrap();
+        ensure_shard_metadata_with_retry(&mut dataset, shard_idx)?;
+
+        let shard = dataset.shards.get(shard_idx).ok_or_else(|| {
+            WebshartError::InvalidShardFormat(format!("Shard index {} out of range", shard_idx))
+        })?;
+
+        let metadata = shard
+            .metadata
+            .as_ref()
+            .ok_or_else(|| WebshartError::MetadataNotFound("Metadata not loaded".to_string()))?;
+
+        let (filename, file_info) = metadata.get_sample_by_index(sample_idx).ok_or_else(|| {
+            WebshartError::InvalidShardFormat(format!(
+                "Sample index {} out of range for shard {}",
+                sample_idx, shard_idx
+            ))
+        })?;
+        let txt_sidecar = metadata
+            .get_txt_sidecar_by_sample_index(sample_idx)
+            .map(|(_, file_info)| file_info);
+
+        let tar_path = shard.tar_path.clone();
+        let is_remote = dataset.is_remote;
+        let token = if is_remote {
+            dataset.get_hf_token()
+        } else {
+            None
+        };
+        if file_info.length > self.config.max_file_size {
+            return Ok(None);
+        }
+        Ok(Some(IndexedTarSample {
+            filename,
+            file_info,
+            txt_sidecar,
+            tar_path,
+            is_remote,
+            token,
+        }))
+    }
+
     fn metadata_output_path(destination: &Path, shard_name: &str) -> Result<PathBuf> {
         let relative = Path::new(shard_name);
         if relative.as_os_str().is_empty()
@@ -2066,41 +2111,15 @@ impl PyTarDataLoader {
         is_remote: bool,
         token: Option<String>,
     ) -> Result<Vec<u8>> {
-        let dataset = self.dataset.lock().unwrap();
-
-        // If we have a shard cache and this is remote, try to get cached version
-        if let Some(cache) = dataset.shard_cache.as_ref().filter(|_| is_remote) {
-            let shard_name = tar_path.rsplit('/').next().unwrap_or(tar_path);
-            let cache = cache.clone();
-            drop(dataset); // Release lock before async operation
-
-            // Cache and acquire the read lock without an eviction race between
-            // those operations.
-            let cached = self.runtime.block_on(cache.cache_shard_for_reading(
-                shard_name,
-                tar_path,
-                token.clone(),
-            ));
-            if let Err(WebshartError::Xet(_) | WebshartError::XetHttp(_)) = &cached {
-                return Err(cached.err().unwrap());
-            }
-            if let Ok((cached_path, _lock)) = cached {
-                let loader = create_file_loader(
-                    &cached_path.to_string_lossy(),
-                    false,
-                    None,
-                    self.runtime.clone(),
-                );
-
-                return loader.load_file(file_info);
-            }
-        } else {
-            drop(dataset);
-        }
-
-        // Fallback to original behavior (no locking needed for non-cached files)
-        let loader = create_file_loader(tar_path, is_remote, token, self.runtime.clone());
-        loader.load_file(file_info)
+        let cache = self.dataset.lock().unwrap().shard_cache.clone();
+        read_indexed_member(
+            tar_path,
+            file_info,
+            is_remote,
+            token.as_deref(),
+            cache.as_deref(),
+            &self.runtime,
+        )
     }
 
     fn load_json_sidecar_bytes(

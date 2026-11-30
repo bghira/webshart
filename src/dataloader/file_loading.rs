@@ -1,15 +1,12 @@
+use super::shard_cache::ShardCache;
 use crate::{
     error::{Result, WebshartError},
     FileInfo,
 };
-use std::sync::Arc;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::runtime::Runtime;
-
-pub trait FileLoader: Send + Sync {
-    fn load_file(&self, file_info: &FileInfo) -> Result<Vec<u8>>;
-}
 
 pub(crate) fn file_http_client() -> Result<reqwest::Client> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -28,55 +25,43 @@ pub(crate) fn file_http_client() -> Result<reqwest::Client> {
     Ok(CLIENT.get().expect("HTTP client initialized").clone())
 }
 
-pub struct LocalFileLoader {
-    tar_path: String,
+fn read_local_member(path: &Path, file_info: &FileInfo) -> Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(file_info.offset))?;
+    let mut data = vec![0u8; file_info.length as usize];
+    file.read_exact(&mut data)?;
+    Ok(data)
 }
 
-impl LocalFileLoader {
-    pub fn new(tar_path: String) -> Self {
-        Self { tar_path }
+pub(super) fn read_indexed_member(
+    tar_path: &str,
+    file_info: &FileInfo,
+    is_remote: bool,
+    token: Option<&str>,
+    cache: Option<&ShardCache>,
+    runtime: &Runtime,
+) -> Result<Vec<u8>> {
+    if !is_remote {
+        return read_local_member(Path::new(tar_path), file_info);
     }
-}
-
-impl FileLoader for LocalFileLoader {
-    fn load_file(&self, file_info: &FileInfo) -> Result<Vec<u8>> {
-        use std::io::{Read, Seek, SeekFrom};
-
-        let mut file = std::fs::File::open(&self.tar_path)?;
-        file.seek(SeekFrom::Start(file_info.offset))?;
-
-        let mut buffer = vec![0u8; file_info.length as usize];
-        file.read_exact(&mut buffer)?;
-
-        Ok(buffer)
-    }
-}
-
-pub struct RemoteFileLoader {
-    url: String,
-    token: Option<String>,
-    runtime: Arc<Runtime>,
-}
-
-impl RemoteFileLoader {
-    pub fn new(url: String, token: Option<String>, runtime: Arc<Runtime>) -> Self {
-        Self {
-            url,
-            token,
-            runtime,
+    if let Some(cache) = cache {
+        let name = tar_path.rsplit('/').next().unwrap_or(tar_path);
+        match runtime.block_on(cache.lock_shard_for_reading(name)) {
+            Ok(_lease) => {
+                runtime.block_on(cache.touch_shard(name));
+                return read_local_member(&cache.get_cached_shard_path(name), file_info);
+            }
+            Err(WebshartError::CacheMiss(_)) => {}
+            Err(error) => return Err(error),
         }
     }
-}
-
-impl FileLoader for RemoteFileLoader {
-    fn load_file(&self, file_info: &FileInfo) -> Result<Vec<u8>> {
-        self.runtime.block_on(read_remote_range(
-            &self.url,
-            self.token.as_deref(),
-            file_info.offset,
-            file_info.length,
-        ))
-    }
+    runtime.block_on(read_remote_range(
+        tar_path,
+        token,
+        file_info.offset,
+        file_info.length,
+    ))
 }
 
 pub(crate) async fn read_remote_range(
@@ -136,17 +121,4 @@ pub(crate) async fn read_remote_range(
         ));
     }
     Ok(data)
-}
-
-pub fn create_file_loader(
-    tar_path: &str,
-    is_remote: bool,
-    token: Option<String>,
-    runtime: Arc<Runtime>,
-) -> Box<dyn FileLoader> {
-    if is_remote {
-        Box::new(RemoteFileLoader::new(tar_path.to_string(), token, runtime))
-    } else {
-        Box::new(LocalFileLoader::new(tar_path.to_string()))
-    }
 }

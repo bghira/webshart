@@ -153,3 +153,11 @@ def test_unpaired_surrogates_in_index_text_do_not_discard_the_shard(tmp_path):
     actual = loader.get_metadata(0)["sample.jpg"]["json_label"]
     assert actual == {**label, "text": "�𐀀�"}
     assert bytes(loader.load_sample(0, 0).data) == b"image bytes"
+
+
+@pytest.mark.parametrize("load_file_data", [True, False])
+def test_indexed_json_read_skips_other_sample_members(tmp_path, load_file_data):
+    payload = b'{"long_caption":"a cafe"}'
+    write_tar(tmp_path, {"sample.json": payload, "sample.txt": b"\xff"})
+    loader = webshart.TarDataLoader(webshart.discover_dataset(str(tmp_path)), load_file_data=load_file_data)
+    assert bytes(loader.load_sample_json(0, 0)) == payload
