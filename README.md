@@ -644,6 +644,13 @@ Hub discovery requires `webshart[hub]`; payload decoding is native Rust and does
 not require PyArrow, `datasets`, or `hf_xet`. Hub payload ranges reuse webshart's
 native Xet transport, with HTTP Range for non-Xet files.
 
+For physical rows carried across aspect buckets, use
+`loader.load_samples(requests, cache_payload=False)`. Each request is a
+`(shard_index, row_index)` pair. The loader uses resident shards and reads
+missing payloads by range, without fetching whole cold shards. Results preserve
+request order and duplicates. `parallel_reads` bounds combined shard and
+row-group concurrency.
+
 Hub repository lookups and JSON metadata reads during Parquet discovery retry
 transient connection failures and HTTP 408, 429, 500, 502, 503, and 504. There
 are up to six attempts with jittered exponential backoff. A server-requested
