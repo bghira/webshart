@@ -117,8 +117,17 @@ def test_prefill_tracks_physical_batch_shards_across_groups_and_resume(datasets,
                 loader.load_state_dict(checkpoints[start - 1])
             for i in range(start, len(expected)):
                 assert [bytes(x.data) for x in loader.next_batch()] == expected[i]
+                current = shards(expected[i])
                 following = shards(expected[i + 1]) if i + 1 < len(expected) else []
-                assert plans[-2] == list(dict.fromkeys(shards(expected[i]) + following))
+                if dataset_index == 1:
+                    positions = {shard: slot for slot, shard in enumerate(loader.order)}
+
+                    def planned(shards):
+                        newest = max(loader.group_start or 0, max((positions[s] for s in shards), default=0))
+                        return [s for s in shards if positions[s] == newest]
+
+                    current, following = planned(current), planned(following)
+                assert plans[-2] == list(dict.fromkeys(current + following))
                 assert plans[-1] == list(dict.fromkeys(following))
                 assert json.loads(json.dumps(loader.state_dict())) == checkpoints[i]
             assert loader.next_batch() is None

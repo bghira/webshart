@@ -29,6 +29,24 @@ def test_sparse_binary_rows_preserve_nulls_order_and_duplicates(tmp_path, nullab
     assert reader.rows_at(indices, columns=["image"]) == [{"image": values[i]} for i in indices]
 
 
+@pytest.mark.parametrize("nullable", [False, True])
+def test_sparse_image_struct_preserves_parent_and_leaf_nullability(tmp_path, nullable):
+    image_type = arrow.struct([("path", arrow.string()), ("bytes", arrow.binary())])
+    values = [
+        {"path": "first", "bytes": b"payload"},
+        {"path": None, "bytes": None},
+        {"path": "external", "bytes": None},
+        None if nullable else {"path": None, "bytes": b"last"},
+    ]
+    schema = arrow.schema([arrow.field("image", image_type, nullable=nullable)])
+    path = tmp_path / "images.parquet"
+    parquet.write_table(arrow.Table.from_arrays([arrow.array(values, type=image_type)], schema=schema), path)
+    reader = _ParquetFile(str(path))
+    assert reader.rows_at([3, 1, 1, 2, 0], columns=["image"]) == [
+        {"image": values[i]} for i in (3, 1, 1, 2, 0)
+    ]
+
+
 def write_source(root, rows=None, *, row_group_size=2, **kwargs):
     path = root / "task" / "part.parquet"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -538,6 +556,32 @@ def test_remote_page_streaming_does_not_download_whole_column_chunk(tmp_path):
         assert reader.bytes_read < 500_000
         assert max(end - begin + 1 for begin, end in requests) <= 100_010
         assert reader.bytes_read < path.stat().st_size // 10
+
+
+def test_scattered_hub_payloads_use_ranges_on_cold_image_structs(tmp_path):
+    import random
+
+    rng = random.Random(42)
+    image_type = arrow.struct([("bytes", arrow.binary()), ("path", arrow.string())])
+    images = [{"bytes": rng.randbytes(8_000), "path": str(i)} for i in range(384)]
+    table = arrow.table({"image": arrow.array(images, type=image_type)})
+    path = tmp_path / "images.parquet"
+    parquet.write_table(table, path, row_group_size=128, data_page_size=24_000, write_batch_size=2, use_dictionary=False)
+    dataset = webshart.discover_parquet_dataset(str(tmp_path))
+    loader = webshart.ParquetDataLoader(dataset)
+    assert dataset.get_shard_info(0)["num_rows"] == len(images)
+    with range_server(path.read_bytes()) as (url, requests):
+        from webshart._webshart import _ParquetCache
+
+        cache = tmp_path / "cache"
+        dataset._shard_cache = _ParquetCache(str(cache), 1, 2)
+        reader = _ParquetFile(url, size=path.stat().st_size)
+        dataset._file = lambda *_, **__: reader
+        # One carried shard can appear as a single-shard batch after caller-side grouping.
+        result = loader.load_samples([(0, 300), (0, 15), (0, 300)], metadata_fields=(), cache_payload=False)
+        assert [sample.payloads["image"] for sample in result] == [images[i] for i in (300, 15, 300)]
+        assert not list(cache.glob("*.parquet"))
+        assert sum(end - start + 1 for start, end in requests) < path.stat().st_size // 3
 
 
 def test_pooled_native_reads_rotate_only_on_the_hub(tmp_path):

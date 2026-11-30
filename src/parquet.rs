@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use futures::{stream, StreamExt, TryStreamExt};
-use parquet::basic::Type as PhysicalType;
+use parquet::basic::{ConvertedType, LogicalType, Repetition, Type as PhysicalType};
 use parquet::column::reader::{ColumnReader, ColumnReaderImpl};
 use parquet::data_type::{ByteArray, DataType};
 use parquet::errors::{ParquetError, Result as ParquetResult};
@@ -413,63 +413,131 @@ fn binary_field(field: &Type) -> bool {
     }
 }
 
-fn sparse_binary_columns(
-    schema: &SchemaDescriptor,
-    projection: &Type,
-) -> Option<Vec<(usize, String)>> {
+#[derive(Clone)]
+struct SparseField {
+    name: String,
+    image: bool,
+    nullable_image: bool,
+    leaves: Vec<(usize, String, bool)>,
+}
+
+fn sparse_binary_columns(schema: &SchemaDescriptor, projection: &Type) -> Option<Vec<SparseField>> {
     projection
         .get_fields()
         .iter()
         .map(|field| {
-            if field.is_group()
-                || !binary_field(field)
-                || field.get_physical_type() != PhysicalType::BYTE_ARRAY
-            {
-                return None;
-            }
-            let index = schema.columns().iter().position(|col| {
-                col.path().parts().len() == 1
-                    && col.name() == field.name()
-                    && col.max_rep_level() == 0
-            })?;
-            Some((index, field.name().to_owned()))
+            let name = field.name();
+            let image = field.is_group();
+            let leaves = if image {
+                let children = field.get_fields();
+                if children.len() != 2
+                    || !children.iter().any(|child| child.name() == "bytes")
+                    || !children.iter().any(|child| child.name() == "path")
+                {
+                    return None;
+                }
+                children.iter().map(AsRef::as_ref).collect()
+            } else {
+                vec![field.as_ref()]
+            };
+            let leaves = leaves
+                .into_iter()
+                .map(|leaf| {
+                    let text = image && leaf.name() == "path";
+                    if leaf.is_group()
+                        || leaf.get_physical_type() != PhysicalType::BYTE_ARRAY
+                        || if text {
+                            leaf.get_basic_info().converted_type() != ConvertedType::UTF8
+                                && !matches!(
+                                    leaf.get_basic_info().logical_type_ref(),
+                                    Some(LogicalType::String)
+                                )
+                        } else {
+                            !binary_field(leaf)
+                        }
+                    {
+                        return None;
+                    }
+                    let index = schema.columns().iter().position(|column| {
+                        let parts = column.path().parts();
+                        column.max_rep_level() == 0
+                            && if image {
+                                parts.len() == 2 && parts[0] == name && parts[1] == leaf.name()
+                            } else {
+                                parts.len() == 1 && parts[0] == name
+                            }
+                    })?;
+                    Some((index, leaf.name().to_owned(), text))
+                })
+                .collect::<Option<_>>()?;
+            Some(SparseField {
+                name: name.to_owned(),
+                image,
+                nullable_image: image
+                    && field.get_basic_info().repetition() == Repetition::OPTIONAL,
+                leaves,
+            })
         })
         .collect()
 }
 
-// Flat binary image columns can skip whole pages and discard unrequested
-// records without constructing image values for intervening rows.
+// Skip unselected records without constructing their encoded image values.
 fn sparse_binary_rows(
     group: &impl RowGroupReader,
-    columns: &[(usize, String)],
+    columns: &[SparseField],
     selected: &[(usize, usize)],
 ) -> ParquetResult<Vec<(usize, Row)>> {
     let mut rows = vec![Vec::new(); selected.len()];
-    for (index, name) in columns {
-        let ColumnReader::ByteArrayColumnReader(mut column) = group.get_column_reader(*index)?
-        else {
-            return Err(parquet_error("Expected a binary image column"));
-        };
-        let mut cursor = 0;
-        let mut values = Vec::with_capacity(1);
-        let mut defs = Vec::with_capacity(1);
-        let mut output = rows.iter_mut();
-        for occurrences in selected.chunk_by(|a, b| a.0 == b.0) {
-            let wanted = occurrences[0].0;
-            if column.skip_records(wanted - cursor)? != wanted - cursor {
-                return Err(parquet_error("Parquet ended before requested row"));
+    for field in columns {
+        let mut values = vec![Vec::new(); selected.len()];
+        let mut present = vec![!field.nullable_image; selected.len()];
+        for (index, name, text) in &field.leaves {
+            let ColumnReader::ByteArrayColumnReader(mut column) =
+                group.get_column_reader(*index)?
+            else {
+                return Err(parquet_error("Expected a binary image column"));
+            };
+            let mut cursor = 0;
+            let mut payload = Vec::with_capacity(1);
+            let mut defs = Vec::with_capacity(1);
+            let mut output = values.iter_mut().zip(&mut present);
+            for occurrences in selected.chunk_by(|a, b| a.0 == b.0) {
+                let wanted = occurrences[0].0;
+                if column.skip_records(wanted - cursor)? != wanted - cursor {
+                    return Err(parquet_error("Parquet ended before requested row"));
+                }
+                payload.clear();
+                defs.clear();
+                let (records, _, _) =
+                    column.read_records(1, Some(&mut defs), None, &mut payload)?;
+                if records != 1 {
+                    return Err(parquet_error("Parquet ended before requested row"));
+                }
+                let value = match payload.pop() {
+                    Some(value) if *text => Field::Str(
+                        std::str::from_utf8(value.data())
+                            .map_err(parquet_error)?
+                            .to_owned(),
+                    ),
+                    Some(value) => Field::Bytes(value),
+                    None => Field::Null,
+                };
+                for (fields, exists) in output.by_ref().take(occurrences.len()) {
+                    fields.push((name.clone(), value.clone()));
+                    *exists |= defs.first().is_some_and(|level| *level > 0);
+                }
+                cursor = wanted + 1;
             }
-            values.clear();
-            defs.clear();
-            let (records, _, _) = column.read_records(1, Some(&mut defs), None, &mut values)?;
-            if records != 1 {
-                return Err(parquet_error("Parquet ended before requested row"));
-            }
-            let value = values.pop().map_or(Field::Null, Field::Bytes);
-            for fields in output.by_ref().take(occurrences.len()) {
-                fields.push((name.clone(), value.clone()));
-            }
-            cursor = wanted + 1;
+        }
+        for ((row, mut fields), exists) in rows.iter_mut().zip(values).zip(present) {
+            let value = if !field.image {
+                fields.pop().expect("a flat column has one value").1
+            } else if exists {
+                Field::Group(Row::new(fields))
+            } else {
+                Field::Null
+            };
+            row.push((field.name.clone(), value));
         }
     }
     Ok(selected

@@ -1,6 +1,7 @@
 """Page-streamed Parquet datasets with separately hosted, row-keyed metadata."""
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import wraps
@@ -1259,6 +1260,8 @@ class ParquetDataLoader:
     ``iter_shard`` for large row groups to reuse decoded dictionaries/pages.
     """
 
+    supports_sparse_payload_reads = True
+
     def __init__(
         self,
         dataset: ParquetDataset,
@@ -1455,14 +1458,20 @@ class ParquetDataLoader:
         *,
         parallel_reads: int = 4,
         metadata_fields=None,
+        cache_payload: bool | None = None,
         decode_jxl: bool = False,
         jxl_max_pixels: int = 40_000_000,
     ) -> list[ParquetSample]:
         """Batch physical rows, sharing row-group reads and preserving duplicates/order.
 
+        Set ``cache_payload=False`` to read cold rows by range without filling the
+        whole-shard cache. The default uses whole-shard caching for single-shard
+        batches and lets the native reader choose for scattered batches.
+
         With ``decode_jxl=True``, ``decoded_jxl`` holds 8-bit pixels or a
         per-row decode error for JPEG XL payloads. Other rows have ``decoded_jxl=None``.
         """
+        parallel_reads = _integer(parallel_reads, "parallel_reads", 1)
         decode_columns = {}
         url_jxl_max_pixels = None
         if decode_jxl:
@@ -1475,22 +1484,25 @@ class ParquetDataLoader:
         for position, (shard, row) in enumerate(requests):
             groups.setdefault(shard, []).append((position, row))
         output = [None] * len(requests)
-        # A scattered batch can revisit evicted shards behind the prefill cursor.
-        # Use resident shards, but leave the cache budget available for read-ahead.
-        single_shard = len(groups) == 1
-        for shard, selected in groups.items():
+        populate = len(groups) == 1 if cache_payload is None else cache_payload
+        shard_workers = min(parallel_reads, len(groups))
+        # There is one concurrency budget across shards and native row groups.
+        row_workers = parallel_reads // max(1, shard_workers)
+
+        def read_group(item):
+            shard, selected = item
             indices = [row for _, row in selected]
             metadata = self.dataset.read_metadata_rows(
-                shard, indices, fields=metadata_fields, parallel_reads=parallel_reads
+                shard, indices, fields=metadata_fields, parallel_reads=row_workers
             )
             lease = None
             if self.dataset._repacked_cache is not None:
                 lease = (
-                    self.dataset._prefill_shard(shard) if single_shard
+                    self.dataset._prefill_shard(shard) if populate
                     else self.dataset._repacked_cache.repacked_shard(self.dataset._repack_key(shard))
                 )
             if lease is None:
-                reader = self.dataset._file(shard, payload=single_shard)
+                reader = self.dataset._file(shard, payload=populate)
             else:
                 if self.dataset._expected_source_revision is not None:
                     self.dataset._file(shard)
@@ -1498,9 +1510,9 @@ class ParquetDataLoader:
             rows = reader.rows_at(
                 indices,
                 columns=self.image_columns,
-                parallel_reads=parallel_reads,
+                parallel_reads=row_workers,
                 shard_cache=self.dataset._shard_cache,
-                cache_payload=True if single_shard else None,
+                cache_payload=True if populate else cache_payload,
                 **decode_columns,
             )
             del lease
@@ -1512,6 +1524,13 @@ class ParquetDataLoader:
                     shard, row, payloads, sample_metadata,
                     decoded_jxl=decoded_jxl, url_jxl_max_pixels=url_jxl_max_pixels,
                 )
+        if shard_workers > 1:
+            with ThreadPoolExecutor(max_workers=shard_workers) as pool:
+                for _ in pool.map(read_group, groups.items()):
+                    pass
+        else:
+            for item in groups.items():
+                read_group(item)
         return output
 
     def iter_shard(

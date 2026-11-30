@@ -238,15 +238,15 @@ class BucketDataLoader:
         self.lookahead = self._read_ref()
         return item
 
-    def _next_shards(self, size):
+    def _next_refs(self, size):
         for rows in self.pending.values():
             if len(rows) >= size:
-                return [shard for shard, _, _ in islice(rows, size)]
+                return list(islice(rows, size))
         if self.lookahead is None:
             rows = next(iter(self.pending.values()), ())
-            return [shard for shard, _, _ in rows]
+            return list(rows)
         if size == 1:
-            return [self.lookahead[1][0]]
+            return [self.lookahead[1]]
 
         # Plan from metadata only. _read_ref commits the saved frontier when the
         # consumer later reads these same records from the other tee branch.
@@ -256,34 +256,44 @@ class BucketDataLoader:
             if item is None:
                 break
             key, ref = item
-            additions[key].append(ref[0])
+            additions[key].append(ref)
             carried = self.pending.get(key, ())
             if len(carried) + len(additions[key]) == size:
-                return [row[0] for row in carried] + additions[key]
+                return [*carried, *additions[key]]
         key = next(iter(self.pending or additions))
-        return [row[0] for row in self.pending.get(key, ())] + additions[key]
+        return [*self.pending.get(key, ()), *additions[key]]
+
+    def _prefill_shards(self, refs):
+        if not self.parquet or not refs:
+            return [shard for shard, _, _ in refs]
+        newest = max(self.group_start or 0, max(group for _, _, group in refs))
+        return [shard for shard, _, group in refs if group == newest]
 
     def _load(self, refs, size):
+        current = self._prefill_shards(refs)
+        cache_payload = False if self.parquet and len(current) < len(refs) else None
         if self.prefill is None:
-            return self._read_samples(refs)
-        current = [shard for shard, _, _ in refs]
+            return self._read_samples(refs, cache_payload=cache_payload)
         try:
             self.prefill.update(current)
-            upcoming = self._next_shards(size)
+            upcoming = self._prefill_shards(self._next_refs(size))
             self.prefill.update(chain(current, upcoming))
             self.prefill.wait(current)
-            samples = self._read_samples(refs)
+            samples = self._read_samples(refs, cache_payload=cache_payload)
         except BaseException:
             self.close()
             raise
         self.prefill.update(upcoming)
         return samples
 
-    def _read_samples(self, refs):
+    def _read_samples(self, refs, *, cache_payload=None):
         refs = [(shard, row) for shard, row, _ in refs]
         if self.parquet:
             if self.load_file_data:
-                return [s for s in self.loader.load_samples(refs) if s.size <= self.max_file_size]
+                return [
+                    s for s in self.loader.load_samples(refs, cache_payload=cache_payload)
+                    if s.size <= self.max_file_size
+                ]
             result = []
             for shard, row in refs:
                 metadata = self.loader.get_metadata(shard, row)
