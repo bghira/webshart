@@ -560,6 +560,7 @@ class ParquetDataset:
                 capture_path, prefix, fingerprint, catalogue_cache_dir
             )
             self.fingerprint = self._shards.fingerprint
+            self._published_rows = self._shards.rows
         else:
             if metadata is not None:
                 records = manifest.get("shards")
@@ -570,6 +571,12 @@ class ParquetDataset:
             self._shards = []
             self._scan_shards(records, prefix, fingerprint, self._shards)
             self.fingerprint = fingerprint.hexdigest()
+            self._published_rows = (
+                sum(shard["num_rows"] for shard in self._shards)
+                if metadata is not None
+                and all("num_rows" in shard for shard in self._shards)
+                else None
+            )
         if not self._shards:
             raise ValueError("No Parquet shards found")
 
@@ -752,9 +759,7 @@ class ParquetDataset:
     @property
     def physical_row_count(self):
         """A published row count, available without opening any shard."""
-        return (
-            self._shards.rows if isinstance(self._shards, _CaptureCatalogue) else None
-        )
+        return self._published_rows
 
     @_synchronized
     def _shard(self, index: int) -> dict:
@@ -806,7 +811,32 @@ class ParquetDataset:
             db.close()
         self._overlays.clear()
 
+    def _pinned_hub_revision(self, index, shard):
+        repo = self._source_repo
+        if (
+            repo.local
+            or repo.s3 is not None
+            or not (
+                shard.get("metadata_path")
+                and shard.get("metadata_sha256")
+                and "num_rows" in shard
+            )
+        ):
+            return None
+        revision = f"hub:{repo.revision}"
+        lookup = self._expected_source_revision
+        if lookup is not None:
+            expected = lookup(index)
+            if expected is not None and expected != revision:
+                raise ValueError(
+                    "Parquet object changed since the accepted dataset view was prepared."
+                )
+        return revision
+
     def source_revision_for_shard(self, index):
+        shard = self._shard(index)
+        if revision := self._pinned_hub_revision(index, shard):
+            return revision
         reader = self._file(index)
         with self._lock:
             return self._view_revision(index, self._shard(index), reader)
@@ -982,6 +1012,8 @@ class ParquetDataset:
             raise ValueError(
                 "Replacement metadata requires a metadata file for every shard"
             )
+        if info is None:
+            info = self._file(index).info()
         path = shard["metadata_path"]
         expected_hash = shard.get("metadata_sha256")
         repository = self._metadata_repo
@@ -1099,11 +1131,16 @@ class ParquetDataset:
             return [
                 {"source_path": shard["path"], "source_row": index} for index in indices
             ]
-        info = self._file(shard_index).info()
         if self.metadata_mode == "replace":
+            info = (
+                None
+                if self._pinned_hub_revision(shard_index, shard)
+                else self._file(shard_index).info()
+            )
             rows = ({} for _ in indices)
         else:
             reader = self._file(shard_index)
+            info = reader.info()
             columns = self._metadata_columns(info, fields)
             rows = (
                 (

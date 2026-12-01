@@ -280,6 +280,44 @@ def test_projected_overlay_and_source_pin_after_restart(tmp_path, monkeypatch, k
         reopened.read_metadata_rows(0, [2], fields=fields)
 
 
+def test_pinned_replacement_index_reuses_validated_source_schema(tmp_path, monkeypatch):
+    source, metadata = tmp_path / "source", tmp_path / "metadata"
+    path = write_source(source)
+    rows = [{"source_row": i, "width": 10 + i} for i in range(3)]
+    write_metadata(metadata, path, rows, mode="replace", kind="parquet")
+    dataset = webshart.discover_parquet_dataset(str(source), metadata=str(metadata))
+    # Model a pinned Hub source while reading the real checksummed companion locally.
+    reader = dataset._file(0)
+    monkeypatch.setattr(dataset._source_repo, "local", False)
+    monkeypatch.setattr(dataset._source_repo, "revision", "a" * 40)
+    monkeypatch.setattr(
+        dataset, "_file", lambda *a, **kw: pytest.fail("opened source parquet")
+    )
+    revision = dataset.source_revision_for_shard(0)
+    assert revision == "hub:" + "a" * 40
+    assert dataset.physical_row_count == 3
+    dataset.bind_source_revisions(lambda _: revision)
+    monkeypatch.setattr(dataset, "_file", lambda index: reader)
+    assert dataset.read_metadata_rows(0, [1], fields=["width"])[0]["width"] == 11
+    monkeypatch.setattr(
+        dataset, "_file", lambda *a, **kw: pytest.fail("reopened validated source")
+    )
+    assert [
+        r["width"] for r in dataset.read_metadata_rows(0, [2, 0, 2], fields=["width"])
+    ] == [12, 10, 12]
+    dataset.bind_source_revisions(lambda _: "other")
+    with pytest.raises(ValueError, match="changed"):
+        dataset.read_metadata_rows(0, [1], fields=["width"])
+
+
+def test_unpublished_row_count_stays_unknown_after_read(tmp_path):
+    write_source(tmp_path)
+    dataset = webshart.discover_parquet_dataset(str(tmp_path))
+    assert dataset.physical_row_count is None
+    assert dataset.get_shard_info(0)["num_rows"] == 3
+    assert dataset.physical_row_count is None
+
+
 def test_json_caption_objects_and_mixed_lists_are_not_stringified(tmp_path):
     source = tmp_path / "source"
     path = write_source(source)

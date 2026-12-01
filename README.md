@@ -1172,6 +1172,8 @@ The JSON metadata file is a list of row objects:
 ]
 ```
 
+If every selected shard declares `num_rows`, `dataset.physical_row_count` returns their sum without opening the source shards. With a pinned Hub source and checksummed companion shards, source revision lookup also avoids opening source shards. In replacement mode the first projected read validates the source schema and row count. Subsequent reads can use the cached companion index alone.
+
 Alternatively, `metadata_path` can name a Parquet file with a `source_row`
 integer column and arbitrary custom columns. Row order and source IDs do not
 matter: the join uses the **source shard path plus zero-based physical row**.
