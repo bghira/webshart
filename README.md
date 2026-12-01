@@ -773,7 +773,7 @@ their ETag checks.
 ### Prepare Parquet image pages for sparse training reads
 
 Use `webshart repack-parquet` from the `scan` extra to rewrite a local shard.
-Point it at the flat binary columns containing the image bytes:
+Select the columns containing embedded image bytes. Flat binary columns and Hugging Face image structs with a binary `bytes` field are supported.
 
 ```bash
 webshart repack-parquet --source original/part.parquet --destination prepared/part.parquet --image-columns source_image edited_image
@@ -784,6 +784,14 @@ image columns. A large individual image can exceed that target. Each row group
 contains up to 128 rows. Before publishing the new file, the command reopens
 it and checks the schema, row order and values against the source. Use a fresh
 destination for each shard. A repacked file has a new physical size and digest.
+
+For local Arrow IPC files and IPC streams, convert each source shard once with the same command.
+
+```bash
+webshart repack-parquet --source-format arrow --source original/part.arrow --destination prepared/part.parquet --image-columns image reference
+```
+
+Each converted shard preserves its physical row order, paired image columns, captions, and geometry columns. Point SimpleTuner’s Webshart dataset at the `prepared` directory and set `webshart.format` to `parquet`. Map the target and conditioning datasets to their respective image columns in `webshart.columns.image`. In the same `webshart.columns` mapping, set `captions`, `width`, and `height` to the original metadata field names. If geometry comes from a separate index, publish it as a Webshart metadata overlay keyed by the converted shard path and original physical `source_row`. Build the manifest against the new Parquet files.
 
 For repeated access to a Hub dataset, call the following after enabling its
 source shard cache. Install the `scan` extra for PyArrow.
