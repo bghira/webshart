@@ -808,10 +808,14 @@ def main():
     queue_parser.add_argument("--num-threads", type=int, default=4)
     queue_parser.add_argument("--flush", action="store_true")
 
-    repack_parser = subparsers.add_parser("repack-parquet", help="Rewrite a Parquet shard for sparse image reads")
-    repack_parser.add_argument("--source", required=True, help="Input Parquet file")
+    repack_parser = subparsers.add_parser("repack-parquet", help="Write a Parquet shard for sparse image reads")
+    repack_parser.add_argument("--source", required=True, help="Input shard file")
+    repack_parser.add_argument(
+        "--source-format", choices=("parquet", "arrow"), default="parquet",
+        help="Input format (arrow accepts IPC files and streams)",
+    )
     repack_parser.add_argument("--destination", required=True, help="New output Parquet file")
-    repack_parser.add_argument("--image-columns", nargs="+", required=True, help="Flat binary image columns")
+    repack_parser.add_argument("--image-columns", nargs="+", required=True, help="Binary or struct image columns")
 
     whitespace_parser = subparsers.add_parser("whitespace-crop", help="Measure whitespace and annotate indexed TAR images")
     whitespace_parser.add_argument("--source", required=True, help="Local directory or Hub dataset")
@@ -996,7 +1000,8 @@ def main():
     elif args.command == "repack-parquet":
         from .repack import repack_parquet
 
-        print(json.dumps(repack_parquet(args.source, args.destination, args.image_columns)))
+        result = repack_parquet(args.source, args.destination, args.image_columns, source_format=args.source_format)
+        print(json.dumps(result))
     elif args.command == "whitespace-crop":
         try:
             from .whitespace import scan_whitespace

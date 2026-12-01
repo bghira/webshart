@@ -31,6 +31,62 @@ def test_repack_preserves_sparse_pairs_and_metadata(tmp_path):
     assert not (tmp_path / "invalid.parquet").exists()
 
 
+@pytest.mark.parametrize("ipc_writer", [pa.ipc.new_file, pa.ipc.new_stream])
+def test_cli_repack_arrow_preserves_paired_physical_rows(tmp_path, monkeypatch, capsys, ipc_writer):
+    import json
+    import sys
+    import webshart
+
+    source, dest = tmp_path / "shard.arrow", tmp_path / "prepared" / "shard.parquet"
+    rows = 291
+    table = pa.table({
+        "image": [{"path": f"{i}.png", "bytes": f"target-{i}".encode()} for i in range(rows)],
+        "reference": [None if i == 138 else f"ref-{i}".encode() for i in range(rows)],
+        "caption": [f"caption {i}" for i in range(rows)],
+        "width": [64] * rows,
+        "height": [48] * rows,
+        "tags": [["example"]] * rows,
+    }).replace_schema_metadata({b"annotations": b"paired"})
+    with source.open("wb") as f, ipc_writer(f, table.schema) as writer:
+        writer.write_table(table, max_chunksize=140)
+
+    monkeypatch.setattr(sys, "argv", ["webshart", "repack-parquet", "--source-format", "arrow",
+                                      "--source", str(source), "--destination", str(dest),
+                                      "--image-columns", "image", "reference"])
+    webshart.main()
+    assert json.loads(capsys.readouterr().out)["rows"] == rows
+    assert pq.read_table(dest).equals(table, check_metadata=True)
+    with pq.ParquetFile(dest) as p:
+        for i in range(p.num_row_groups):
+            group = p.metadata.row_group(i)
+            assert group.num_rows <= 128
+            payloads = [group.column(j) for j in range(group.num_columns)
+                        if group.column(j).path_in_schema in ("image.bytes", "reference")]
+            assert len(payloads) == 2
+            assert all(col.has_offset_index and col.dictionary_page_offset is None for col in payloads)
+
+    ds = webshart.discover_parquet_dataset(str(dest.parent), caption_column="caption")
+    loader = webshart.ParquetDataLoader(ds, image_columns=["reference"])
+    indices = [140, 138, 0, rows - 1, 140]
+    samples = loader.load_samples([(0, i) for i in indices])
+    for i, sample in zip(indices, samples, strict=True):
+        assert sample.data == table["image"][i].as_py()["bytes"]
+        assert sample.payloads["reference"] == table["reference"][i].as_py()
+        assert (sample.metadata["source_row"], sample.metadata["width"], sample.metadata["height"]) == (i, 64, 48)
+        assert sample.metadata["captions"] == f"caption {i}"
+
+
+def test_truncated_ipc_stream_leaves_no_published_shard(tmp_path):
+    source, dest = tmp_path / "stream.arrow", tmp_path / "out.parquet"
+    table = pa.table({"image": [b"first", b"second"]})
+    with source.open("wb") as f, pa.ipc.new_stream(f, table.schema) as writer:
+        writer.write_table(table, max_chunksize=1)
+    source.write_bytes(source.read_bytes()[:-12])
+    with pytest.raises((pa.ArrowInvalid, OSError)):
+        repack_parquet(source, dest, source_format="arrow")
+    assert not dest.exists()
+
+
 def test_shared_repacked_cache_reuses_pinned_rows_and_evicts_between_batches(tmp_path, monkeypatch):
     from contextlib import ExitStack
     from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
