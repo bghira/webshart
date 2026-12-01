@@ -735,6 +735,12 @@ overrides. Payload columns are excluded. `metadata_fields=[]` on `load_samples`
 loads image payloads without captions or other optional metadata. Omitting
 `fields` or `metadata_fields` returns all non-payload metadata.
 
+For Parquet companions with `metadata_sha256`, the reader keeps a verified local
+snapshot while the index is open. It scans row identity and validates coverage
+once, then decodes the requested columns and rows from the snapshot. Bucket
+scans can read geometry and caption-presence flags while training batches fetch
+the corresponding caption text later.
+
 Projected sample listings still read capture status fields and omit failed
 captures. Aspect buckets accept `metadata_fields` too and add the dimensions
 needed for bucketing. `list_samples_in_shard` materializes the resulting list;

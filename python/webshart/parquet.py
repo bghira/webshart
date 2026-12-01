@@ -6,9 +6,10 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import wraps
 from http.client import IncompleteRead
-from itertools import accumulate
+from itertools import accumulate, batched
 import hashlib
 import json
+import shutil
 import sqlite3
 import os
 import pickle
@@ -177,12 +178,15 @@ class _Repository:
             Path(self.location(path)).stat().st_size if self.local else self.files[path]
         )
 
-    def _read_hub_json(self, path: str) -> bytes:
+    def _open_hub_file(self, path: str):
         url = self.location(path)
         token = _hub_request_token(self.token, url)
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         request = Request(url, headers=headers)
-        with build_opener(_SafeRedirect()).open(request, timeout=60) as response:
+        return build_opener(_SafeRedirect()).open(request, timeout=60)
+
+    def _read_hub_json(self, path: str) -> bytes:
+        with self._open_hub_file(path) as response:
             content = response.read(16 * 1024 * 1024 + 1)
             if len(content) > 16 * 1024 * 1024:
                 raise ValueError("JSON metadata exceeds 16 MiB")
@@ -190,6 +194,26 @@ class _Repository:
             if response.length:
                 raise IncompleteRead(content, response.length)
         return content
+
+    def copy_file(self, path, destination):
+        if self.local:
+            shutil.copyfile(self.location(path), destination)
+        elif self.s3 is not None:
+            self.s3.download_manifest(self.prefix + path, destination, max_bytes=self.size(path))
+        else:
+            def download():
+                remaining = self.size(path)
+                with self._open_hub_file(path) as response, destination.open("wb") as output:
+                    while remaining:
+                        chunk = response.read(min(remaining, 1024 * 1024))
+                        if not chunk:
+                            raise IncompleteRead(b"", remaining)
+                        output.write(chunk)
+                        remaining -= len(chunk)
+                    if response.read(1):
+                        raise ValueError("Companion Parquet file exceeds its published size")
+
+            retry_hub_read(download)
 
     def _json_bytes(self, path: str, expected_hash: str | None = None) -> bytes:
         if self.size(path) > 16 * 1024 * 1024:
@@ -393,6 +417,19 @@ class _CaptureCatalogue:
             "SELECT position FROM shards WHERE path = ?", (path,)
         ).fetchone()
         return row[0] if row is not None else None
+
+
+@dataclass
+class _OverlayIndex:
+    db: sqlite3.Connection
+    snapshot: TemporaryDirectory | None = None
+    reader: _ParquetFile | None = None
+    info: dict | None = None
+
+    def close(self):
+        self.db.close()
+        if self.snapshot is not None:
+            self.snapshot.cleanup()
 
 
 class ParquetDataset:
@@ -807,8 +844,8 @@ class ParquetDataset:
         self._expected_source_revision = lookup
         self._files.clear()
         self._metadata_cache.clear()
-        for db in self._overlays.values():
-            db.close()
+        for overlay in self._overlays.values():
+            overlay.close()
         self._overlays.clear()
 
     def _pinned_hub_revision(self, index, shard):
@@ -845,7 +882,7 @@ class ParquetDataset:
         physical = self._reader_revision(shard, reader)
         if "metadata_path" in shard and "metadata_sha256" not in shard:
             overlay = self._overlay_index(index, shard, reader.info())
-            (digest,) = overlay.execute("SELECT digest FROM revision").fetchone()
+            (digest,) = overlay.db.execute("SELECT digest FROM revision").fetchone()
             return json.dumps([physical, digest], separators=(",", ":"))
         return physical
 
@@ -996,9 +1033,12 @@ class ParquetDataset:
                 )
             }
         if "metadata_path" in shard or self.metadata_mode == "replace":
-            db = self._overlay_index(index, shard, info)
-            for row_index, value in db.execute("SELECT position, value FROM overlay"):
-                records.setdefault(row_index, {}).update(pickle.loads(value))
+            overlay = self._overlay_index(index, shard, info)
+            for batch in batched(overlay.db.execute("SELECT position, value FROM overlay"), 256):
+                positions, stored = zip(*batch, strict=True)
+                values = self._overlay_values(overlay, stored, None, self.parallel_reads)
+                for row_index, value in zip(positions, values, strict=True):
+                    records.setdefault(row_index, {}).update(value)
         self._metadata_cache[index] = records
         if len(self._metadata_cache) > self.metadata_cache_size:
             self._metadata_cache.popitem(last=False)
@@ -1017,34 +1057,44 @@ class ParquetDataset:
         path = shard["metadata_path"]
         expected_hash = shard.get("metadata_sha256")
         repository = self._metadata_repo
-        if path.endswith(".json"):
-            rows = repository.iter_json_rows(path, expected_hash)
-        else:
-            reader = _ParquetFile(
-                repository.location(path),
-                size=repository.size(path),
-                hf_token=self.hf_token,
-                max_page_bytes=self.max_page_bytes,
-                s3=repository.s3,
-            )
-            if expected_hash:
-                reader.verify_sha256(expected_hash)
-            if reader.info()["binary_columns"]:
-                raise ValueError(
-                    "Custom metadata must not contain binary payload columns"
-                )
-            rows = reader.rows()
-        forbidden = set(info["binary_columns"]) | {
-            self.image_column,
-            self.image_url_column,
-        }
+        forbidden = set(info["binary_columns"]) | {self.image_column, self.image_url_column}
         db = sqlite3.connect("", check_same_thread=False)
+        overlay = _OverlayIndex(db)
         try:
+            if path.endswith(".json"):
+                rows = repository.iter_json_rows(path, expected_hash)
+            else:
+                if expected_hash:
+                    overlay.snapshot = TemporaryDirectory()
+                    local = Path(overlay.snapshot.name) / "companion.parquet"
+                    repository.copy_file(path, local)
+                    with local.open("rb") as stream:
+                        if hashlib.file_digest(stream, "sha256").hexdigest() != expected_hash:
+                            raise ValueError("Metadata SHA-256 mismatch")
+                    reader = _ParquetFile(str(local), max_page_bytes=self.max_page_bytes)
+                else:
+                    reader = _ParquetFile(
+                        repository.location(path), size=repository.size(path), hf_token=self.hf_token,
+                        max_page_bytes=self.max_page_bytes, s3=repository.s3,
+                    )
+                schema = reader.info()
+                if schema["binary_columns"]:
+                    raise ValueError("Custom metadata must not contain binary payload columns")
+                if forbidden.intersection(schema["columns"]):
+                    raise ValueError("Custom metadata cannot override payload columns")
+                if expected_hash:
+                    overlay.reader, overlay.info = reader, schema
+                    if "source_row" not in schema["columns"]:
+                        raise ValueError("Custom metadata requires source_row")
+                    identity = [key for key in ("source_row", "source_path") if key in schema["columns"]]
+                    rows = reader.rows(columns=identity)
+                else:
+                    rows = reader.rows()
             db.execute(
                 "CREATE TABLE overlay(position INTEGER PRIMARY KEY, value BLOB NOT NULL)"
             )
             digest = hashlib.sha256() if expected_hash is None else None
-            for row in rows:
+            for offset, row in enumerate(rows):
                 if not isinstance(row, dict):
                     raise ValueError("Custom metadata rows must be objects")
                 i = _integer(row.get("source_row"), "source_row")
@@ -1055,10 +1105,10 @@ class ParquetDataset:
                 if forbidden.intersection(row):
                     raise ValueError("Custom metadata cannot override payload columns")
                 try:
-                    encoded = pickle.dumps(self._decode(row), protocol=5)
-                    db.execute("INSERT INTO overlay VALUES (?,?)", (i, encoded))
+                    stored = offset if overlay.reader is not None else pickle.dumps(self._decode(row), protocol=5)
+                    db.execute("INSERT INTO overlay VALUES (?,?)", (i, stored))
                     if digest is not None:
-                        digest.update(encoded)
+                        digest.update(stored)
                 except sqlite3.IntegrityError as exc:
                     raise ValueError("Duplicate metadata source_row") from exc
             if self.metadata_mode == "replace" and db.total_changes != info["num_rows"]:
@@ -1068,12 +1118,22 @@ class ParquetDataset:
                 db.execute("INSERT INTO revision VALUES (?)", (digest.hexdigest(),))
             db.commit()
         except BaseException:
-            db.close()
+            overlay.close()
             raise
-        self._overlays[index] = db
+        self._overlays[index] = overlay
         if len(self._overlays) > self.metadata_cache_size:
             self._overlays.popitem(last=False)[1].close()
-        return db
+        return overlay
+
+    def _overlay_values(self, overlay, stored, fields, parallel_reads):
+        if overlay.reader is None:
+            return [pickle.loads(value) if value is not None else {} for value in stored]
+        offsets = [value for value in stored if value is not None]
+        columns = self._metadata_columns(overlay.info, fields)
+        if not offsets or not columns:
+            return [{} for _ in stored]
+        projected = iter(overlay.reader.rows_at(offsets, columns=columns, parallel_reads=parallel_reads))
+        return [self._decode(next(projected)) if value is not None else {} for value in stored]
 
     @staticmethod
     def _check_row(shard, index):
@@ -1159,12 +1219,13 @@ class ParquetDataset:
             with self._lock:
                 overlay = self._overlay_index(shard_index, shard, info)
                 output = []
-                for index, row in zip(indices, rows, strict=True):
-                    value = overlay.execute(
-                        "SELECT value FROM overlay WHERE position=?", (index,)
-                    ).fetchone()
-                    if value is not None:
-                        row.update(pickle.loads(value[0]))
+                stored = []
+                for index in indices:
+                    record = overlay.db.execute("SELECT value FROM overlay WHERE position=?", (index,)).fetchone()
+                    stored.append(record[0] if record is not None else None)
+                values = self._overlay_values(overlay, stored, fields, parallel_reads)
+                for index, row, value in zip(indices, rows, values, strict=True):
+                    row.update(value)
                     output.append(self._row_metadata(shard, index, row, fields))
                 return output
         return [

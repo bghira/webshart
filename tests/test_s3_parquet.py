@@ -231,6 +231,30 @@ def test_sparse_paired_batch_uses_cached_shard_and_only_requested_pages(tmp_path
         assert any(key == keys[1] and method == "GET" and "range" not in h for method, key, h in calls)
 
 
+def test_projected_companion_keeps_one_verified_s3_download(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    shard = source / "part.parquet"
+    pq.write_table(pa.table({"image": [b"a", b"b"]}), shard)
+    companion = tmp_path / "metadata.parquet"
+    pq.write_table(pa.table({"source_row": [1, 0], "width": [2, 1], "captions": ["second", "first"]}), companion)
+    manifest = {
+        "format": "webshart-parquet", "version": 1, "metadata_mode": "replace",
+        "shards": [{
+            "path": shard.name, "size": shard.stat().st_size, "num_rows": 2,
+            "metadata_path": companion.name, "metadata_sha256": hashlib.sha256(companion.read_bytes()).hexdigest(),
+        }],
+    }
+    objects = {"index/webshart-parquet.json": json.dumps(manifest).encode(), "index/metadata.parquet": companion.read_bytes()}
+    with s3_server(objects) as (options, calls, _):
+        dataset = ParquetDataset(str(source), metadata="s3://test-bucket/index", s3_options=options)
+        assert dataset.read_metadata_rows(0, [1], fields=["width"])[0]["width"] == 2
+        before = len(calls)
+        assert dataset.read_metadata_rows(0, [0], fields=["captions"])[0]["captions"] == "first"
+        assert len(calls) == before
+        assert sum(method == "GET" and key == "index/metadata.parquet" for method, key, _ in calls) == 1
+
+
 def test_s3_cache_evicts_idle_readers_and_reopens_with_verified_etag(tmp_path):
     objects = capture(tmp_path)
     first = "parts/part.parquet"
