@@ -533,6 +533,33 @@ Hub reads accept `hf_token=` and also honor `HF_TOKEN`. This includes gated
 datasets and separately hosted metadata. Local discovery recursively pairs tar
 and JSON indexes, preserving their relative subdirectories.
 
+### Pinning indexed TAR datasets
+
+With `webshart[hub]` installed, create a catalogue once from the payload and
+index repositories. Generation resolves both revisions to commit hashes, reads
+each JSON index, and checks its recorded TAR size against the Hub file listing.
+
+```python
+from webshart import discover_dataset, write_tar_catalogue
+
+write_tar_catalogue(
+    "catalogue.json",
+    "org/images",
+    metadata="org/image-indexes",
+    subfolder="train",
+)
+ds = discover_dataset("org/images", metadata="catalogue.json")
+print(ds.physical_row_count)
+```
+
+The count includes physical samples before training filters. Opening a catalogue
+loads shard counts immediately and fetches individual indexes as needed. To
+share it, upload the JSON file to a Hub dataset and pass
+`hf://datasets/org/catalogues@<full-commit-hash>/catalogue.json` as `metadata`.
+Caches and loader checkpoints distinguish catalogues with different shard
+revisions. Export metadata changes to a separate directory when using a pinned
+catalogue.
+
 ### Scanning whitespace in indexed TAR images
 
 Install `webshart[scan]`. The scanner accepts local directories and Hugging Face
