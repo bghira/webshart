@@ -17,7 +17,7 @@ from webshart._webshart import _ParquetFile, _S3Store
 
 
 @contextmanager
-def s3_server(objects, hashes=None):
+def s3_server(objects, hashes=None, *, whole_get=None):
     calls = []
     etags = {
         key: '"' + hashlib.md5(data).hexdigest() + '"' for key, data in objects.items()
@@ -49,6 +49,8 @@ def s3_server(objects, hashes=None):
                 return
             data = objects[key]
             span = self.headers.get("Range")
+            if body and not span and whole_get is not None:
+                data = whole_get(key, data)
             self.send_response(206 if span else 200)
             if span:
                 start, end = (int(v) for v in span.removeprefix("bytes=").split("-"))
@@ -826,6 +828,52 @@ def repeated_capture(tmp_path, count):
     descriptor["manifest_sha256"] = hashlib.sha256(objects[manifest_key]).hexdigest()
     objects[descriptor_key] = json.dumps(descriptor).encode()
     return objects, contents
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_sequential_prefill_retries_a_failed_shard_on_demand(tmp_path, recovers, caplog):
+    import time
+
+    objects, contents = repeated_capture(tmp_path, 3)
+    attempts = []
+
+    def short_response(key, data):
+        if key == "parts/01.parquet":
+            attempts.append(key)
+            if len(attempts) == 1 or not recovers:
+                return data[:-1]
+        return data
+
+    def wait_for_range(cursor, expected):
+        deadline = time.monotonic() + 5
+        while cursor.ready_range != expected:
+            assert cursor.error is None and time.monotonic() < deadline
+            time.sleep(0.01)
+
+    with s3_server(objects, whole_get=short_response) as (options, _, _):
+        cache = tmp_path / "shards"
+        loader = _open_single_shard_cache(options, cache, 2 * len(contents))
+        with closing(loader.dataset.sequential_prefill(active_shards=1)) as cursor:
+            cursor.advance(0)
+            wait_for_range(cursor, (0, 1))
+            assert len(list(cache.glob("*.parquet"))) == 1
+            assert loader.load_samples([(0, 0)], metadata_fields=())[0].data == b"first"
+
+            cursor.advance(1)
+            wait_for_range(cursor, (1, 1))
+            assert len(attempts) == 1
+            if recovers:
+                assert loader.load_samples([(1, 2)], metadata_fields=())[0].data == b"third"
+            else:
+                with pytest.raises(OSError, match=f"expected {len(contents)} bytes, received {len(contents) - 1}"):
+                    loader.load_samples([(1, 2)], metadata_fields=())
+            assert len(attempts) == 2
+
+            cursor.advance(2)
+            wait_for_range(cursor, (2, 3))
+            assert loader.load_samples([(2, 3)], metadata_fields=())[0].data == b"fourth"
+        assert "Could not prefill shard 1" in caplog.text
+        assert "S3 shard length mismatch" in caplog.text
 
 
 @pytest.mark.parametrize("order_options", [

@@ -11,6 +11,8 @@ from filelock import FileLock, Timeout
 
 from ._webshart import _shuffled_shard_order
 
+_PREFILL_MISS = object()
+
 
 class GroupedShardOrder:
     """Shuffle complete groups after a fixed prefix, keeping the partial tail in place."""
@@ -139,6 +141,15 @@ class SequentialShardPrefill:
         finally:
             lock.release()
 
+    def _acquire(self, shard):
+        try:
+            return self.acquire(shard)
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "Could not prefill shard %d. The reader will fetch it on demand: %s", shard, exc
+            )
+            return _PREFILL_MISS
+
     def _fill(self, pool):
         resident = deque()
         running = set()
@@ -176,15 +187,16 @@ class SequentialShardPrefill:
                     if used + size > limit:
                         break
                     # The future owns the read lease until the consumer moves past it.
-                    future = pool.submit(self.acquire, shard)
+                    future = pool.submit(self._acquire, shard)
                     running.add(future)
                     resident.append((next_shard, size, future))
                     used += size
                     next_shard += 1
                     del future
                 if not running:
-                    self.ready_range = (first, next_shard)
-                    if not reported_full and resident:
+                    stop = next((pos for pos, _, task in resident if task.result() is _PREFILL_MISS), next_shard)
+                    self.ready_range = (first, stop)
+                    if not reported_full and first < stop == next_shard:
                         logging.getLogger(__name__).info(
                             "Sequential shard prefill holds %d shards (%d of %d bytes).",
                             len(resident),
