@@ -444,6 +444,9 @@ impl PyTarDataLoader {
         dict.set_item("metadata_source", &self.metadata_source)?;
 
         let dataset = self.dataset.lock().unwrap();
+        if let Some(digest) = &dataset.catalogue_digest {
+            dict.set_item("catalogue_digest", digest)?;
+        }
         dict.set_item("num_shards", dataset.num_shards())?;
         dict.set_item("is_remote", dataset.is_remote)?;
         dict.set_item("version", 4)?;
@@ -463,6 +466,15 @@ impl PyTarDataLoader {
             }
         }
 
+        let saved_digest: Option<String> = state_dict
+            .get_item("catalogue_digest")?
+            .map(|v| v.extract())
+            .transpose()?;
+        if self.dataset.lock().unwrap().catalogue_digest != saved_digest {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "TAR catalogue changed since the checkpoint",
+            ));
+        }
         let mut new_shard = self.current_shard;
         let mut new_file_index = 0;
 
@@ -1289,11 +1301,20 @@ impl PyTarDataLoader {
         destination: Option<String>,
         shard_indices: Option<Vec<usize>>,
     ) -> PyResult<Py<PyAny>> {
-        let (num_shards, cache_dir) = {
+        let (num_shards, cache_dir, pinned) = {
             let dataset = self.dataset.lock().unwrap();
-            (dataset.num_shards(), dataset.metadata_cache_dir())
+            (
+                dataset.num_shards(),
+                dataset.metadata_cache_dir(),
+                dataset.catalogue_digest.is_some(),
+            )
         };
         let persist_to_cache = destination.is_none();
+        if persist_to_cache && pinned {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Provide a separate export directory for pinned TAR catalogue metadata",
+            ));
+        }
         let destination = match destination {
             Some(path) => Path::new(&path).to_path_buf(),
             None => cache_dir.ok_or_else(|| {
@@ -1355,11 +1376,13 @@ impl PyTarDataLoader {
             if !persist_to_cache {
                 Self::write_metadata_file(&output_path, &metadata)?;
             }
-            self.dataset.lock().unwrap().replace_shard_metadata(
-                shard_idx,
-                metadata,
-                (!persist_to_cache).then(|| output_path.clone()),
-            )?;
+            if !pinned {
+                self.dataset.lock().unwrap().replace_shard_metadata(
+                    shard_idx,
+                    metadata,
+                    (!persist_to_cache).then(|| output_path.clone()),
+                )?;
+            }
             output_paths.push(output_path.to_string_lossy().to_string());
         }
 
@@ -1935,21 +1958,12 @@ impl PyTarDataLoader {
             None => None,
         };
 
-        if metadata_source.is_some() {
-            let discovery = DatasetDiscovery::new()
-                .with_optional_token(hf_token)
-                .with_metadata_source(metadata_source);
-
-            let dataset = if Path::new(&source_str).exists() {
-                discovery.discover_local(Path::new(&source_str))?
-            } else {
-                py.detach(|| {
-                    Runtime::new()?.block_on(discovery.discover_huggingface(&source_str, None))
-                })?
-            };
-
-            let py_dataset = Py::new(py, PyDiscoveredDataset { inner: dataset })?;
-            return Ok(py_dataset.into_any());
+        if let Some(metadata) = metadata_source {
+            let discovery = py.import("webshart")?.getattr("discover_dataset")?;
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("metadata", metadata)?;
+            kwargs.set_item("hf_token", hf_token)?;
+            return Ok(discovery.call((source_str,), Some(&kwargs))?.unbind());
         }
 
         Ok(PyString::new(py, &source_str).into_any().unbind())

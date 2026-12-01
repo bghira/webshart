@@ -18,7 +18,7 @@ use tokio::runtime::Runtime;
 const RESIDENT_SHARD_METADATA_LIMIT: usize = 8;
 
 /// Shard statistics retained after eviction for listing and seeking.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ShardSummary {
     pub num_files: usize,
     num_samples: usize,
@@ -51,6 +51,7 @@ pub struct DiscoveredDataset {
     cached_total_size: Option<u64>,
     cached_total_files: Option<usize>,
     pub metadata_source: Option<String>,
+    pub(crate) catalogue_digest: Option<String>,
     runtime: Arc<Runtime>,
     /// Optional cache directory for metadata
     cache_dir: Option<PathBuf>,
@@ -159,6 +160,9 @@ impl DiscoveredDataset {
             temporary
                 .persist(&output_path)
                 .map_err(|error| error.error)?;
+            if self.catalogue_digest.is_some() {
+                continue;
+            }
             let shard = &mut self.shards[shard_index];
             shard.metadata = None;
             shard.metadata_summary = None;
@@ -166,7 +170,7 @@ impl DiscoveredDataset {
             shard.json_path = output_path.to_string_lossy().into_owned();
             self.metadata_recency.retain(|&index| index != shard_index);
         }
-        if let Some(destination) = destination {
+        if let Some(destination) = destination.filter(|_| self.catalogue_digest.is_none()) {
             self.metadata_source = Some(destination.to_string_lossy().into_owned());
             self.cache_dir = None;
         }
@@ -197,19 +201,27 @@ impl DiscoveredDataset {
             self.save_metadata_to_cache(&self.shards[shard_index].name, &metadata)?;
         }
         self.shards[shard_index].exported_metadata_path = exported_metadata_path;
-        self.cache_shard_metadata(shard_index, metadata);
+        self.cache_shard_metadata(shard_index, metadata)?;
         Ok(())
     }
 
-    fn cache_shard_metadata(&mut self, shard_index: usize, metadata: ShardMetadata) {
+    fn cache_shard_metadata(&mut self, shard_index: usize, metadata: ShardMetadata) -> Result<()> {
         let shard = &mut self.shards[shard_index];
-        shard.metadata_summary = Some(ShardSummary {
+        let summary = ShardSummary {
             num_files: metadata.num_files(),
             num_samples: metadata.num_samples(),
             size: metadata.filesize,
-        });
+        };
+        if self.catalogue_digest.is_some() && shard.metadata_summary != Some(summary) {
+            return Err(WebshartError::InvalidShardFormat(format!(
+                "Index does not match the published TAR catalogue for {}",
+                shard.name
+            )));
+        }
+        shard.metadata_summary = Some(summary);
         shard.metadata = Some(Arc::new(metadata));
         self.touch_shard_metadata(shard_index);
+        Ok(())
     }
 
     fn touch_shard_metadata(&mut self, shard_index: usize) {
@@ -227,6 +239,10 @@ impl DiscoveredDataset {
         cache_limit_gb: f64,
         parallel_downloads: usize,
     ) -> Result<()> {
+        let location = match &self.catalogue_digest {
+            Some(digest) => location.join(digest),
+            None => location,
+        };
         let mut cache = ShardCache::new(location, cache_limit_gb, parallel_downloads);
         cache.ensure_cache_dir().await?;
         cache.initialize_from_disk().await?;
@@ -298,6 +314,10 @@ impl DiscoveredDataset {
         if let Some(subfolder) = &self.subfolder {
             key.push_str("__");
             key.push_str(&subfolder.replace('/', "_"));
+        }
+        if let Some(digest) = &self.catalogue_digest {
+            key.push_str("__");
+            key.push_str(digest);
         }
         key
     }
@@ -404,12 +424,12 @@ impl DiscoveredDataset {
 
         if let Some(path) = &shard.exported_metadata_path {
             let metadata = crate::metadata::parse_index_json(&fs::read_to_string(path)?)?;
-            self.cache_shard_metadata(shard_index, metadata);
+            self.cache_shard_metadata(shard_index, metadata)?;
             return Ok(());
         }
 
         if let Some(cached) = self.load_cached_metadata(&shard.name) {
-            self.cache_shard_metadata(shard_index, cached);
+            self.cache_shard_metadata(shard_index, cached)?;
             return Ok(());
         }
 
@@ -437,9 +457,9 @@ impl DiscoveredDataset {
 
         match result {
             Ok(metadata) => {
-                // Save to cache if caching is enabled
-                let _ = self.save_metadata_to_cache(&shard.name, &metadata);
-                self.cache_shard_metadata(shard_index, metadata);
+                self.cache_shard_metadata(shard_index, metadata)?;
+                let shard = &self.shards[shard_index];
+                let _ = self.save_metadata_to_cache(&shard.name, shard.metadata.as_ref().unwrap());
                 Ok(())
             }
             Err(e) => {
@@ -870,6 +890,7 @@ impl DatasetDiscovery {
             cached_total_size: None,
             cached_total_files: None,
             metadata_source: self.metadata_resolver.get_source(),
+            catalogue_digest: None,
             runtime: self.runtime.clone(),
         })
     }
@@ -995,6 +1016,7 @@ impl DatasetDiscovery {
             cached_total_size: cached_size,
             cached_total_files: final_cached_files,
             metadata_source: self.metadata_resolver.get_source(),
+            catalogue_digest: None,
             runtime: self.runtime.clone(),
         })
     }
@@ -1347,6 +1369,61 @@ impl PyDatasetDiscovery {
         Self { inner: discovery }
     }
 
+    #[staticmethod]
+    fn _index_summary(json: &str) -> PyResult<(usize, usize, u64)> {
+        let meta: ShardMetadata =
+            crate::metadata::parse_index_json(json).map_err(WebshartError::from)?;
+        Ok((meta.num_files(), meta.num_samples(), meta.filesize))
+    }
+
+    #[pyo3(signature = (source, rows, subfolder=None))]
+    fn _from_tar_catalogue(
+        &self,
+        source: String,
+        rows: Vec<(String, String, String, usize, usize, u64)>,
+        subfolder: Option<String>,
+    ) -> PyResult<PyDiscoveredDataset> {
+        use sha2::{Digest, Sha256};
+        let digest = crate::digest_to_hex(Sha256::digest(
+            serde_json::to_vec(&rows).map_err(WebshartError::from)?,
+        ));
+        let shards = rows
+            .into_iter()
+            .map(
+                |(name, tar_path, json_path, num_files, num_samples, size)| ShardPair {
+                    name,
+                    tar_path,
+                    json_path,
+                    metadata: None,
+                    metadata_summary: Some(ShardSummary {
+                        num_files,
+                        num_samples,
+                        size,
+                    }),
+                    exported_metadata_path: None,
+                },
+            )
+            .collect();
+        Ok(PyDiscoveredDataset {
+            inner: DiscoveredDataset {
+                name: source,
+                subfolder,
+                is_remote: true,
+                shards,
+                discovery_token: self.inner.hf_token.clone(),
+                cached_total_size: None,
+                cached_total_files: None,
+                metadata_source: self.inner.metadata_resolver.get_source(),
+                catalogue_digest: Some(digest),
+                runtime: self.inner.runtime.clone(),
+                cache_dir: None,
+                metadata_recency: VecDeque::new(),
+                rate_limit_delay: None,
+                shard_cache: None,
+            },
+        })
+    }
+
     fn discover_local(&self, path: &str) -> PyResult<PyDiscoveredDataset> {
         let dataset = self.inner.discover_local(Path::new(path))?;
         Ok(PyDiscoveredDataset { inner: dataset })
@@ -1465,6 +1542,15 @@ impl PyDiscoveredDataset {
     #[getter]
     fn name(&self) -> &str {
         &self.inner.name
+    }
+
+    /// Number of published samples, available without opening any shard index.
+    #[getter]
+    fn physical_row_count(&self) -> Option<usize> {
+        self.inner.catalogue_digest.as_ref()?;
+        self.inner.shards.iter().try_fold(0usize, |count, shard| {
+            count.checked_add(shard.metadata_summary?.num_samples)
+        })
     }
 
     #[getter]
