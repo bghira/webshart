@@ -7,11 +7,12 @@ use object_store::{
     Attributes, GetOptions, GetRange, ObjectMeta, ObjectStore, StaticCredentialProvider,
 };
 use pyo3::{
-    exceptions::{PyFileNotFoundError, PyOSError, PyPermissionError, PyValueError},
+    exceptions::{PyOSError, PyValueError},
     prelude::*,
     types::PyBytes,
 };
 use std::{
+    io::{Error, ErrorKind},
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -38,18 +39,31 @@ pub(crate) struct Store {
     counts: TransportCounts,
 }
 
-pub(crate) fn python_error(error: object_store::Error) -> PyErr {
-    match error {
-        object_store::Error::NotFound { .. } => PyFileNotFoundError::new_err("S3 object not found"),
+fn request_error(error: object_store::Error, context: &'static str) -> Error {
+    let (kind, message) = match error {
+        object_store::Error::NotFound { .. } => (ErrorKind::NotFound, "S3 object not found"),
         object_store::Error::PermissionDenied { .. }
-        | object_store::Error::Unauthenticated { .. } => {
-            PyPermissionError::new_err("S3 authentication or access denied")
-        }
+        | object_store::Error::Unauthenticated { .. } => (
+            ErrorKind::PermissionDenied,
+            "S3 authentication or access denied",
+        ),
         object_store::Error::Precondition { .. } => {
-            PyOSError::new_err("S3 object changed during reading")
+            (ErrorKind::Other, "S3 object changed during reading")
         }
-        _ => PyOSError::new_err("S3 request failed; check endpoint, credentials, and network"),
-    }
+        object_store::Error::InvalidPath { .. } => {
+            (ErrorKind::InvalidInput, "Invalid S3 object path")
+        }
+        _ => (ErrorKind::Other, context),
+    };
+    Error::new(kind, message)
+}
+
+pub(crate) fn python_error(error: object_store::Error) -> PyErr {
+    request_error(
+        error,
+        "S3 request failed; check endpoint, credentials, and network",
+    )
+    .into()
 }
 
 fn path(key: &str) -> object_store::Result<ObjectPath> {
@@ -135,7 +149,11 @@ impl Store {
             .acquire()
             .await
             .expect("S3 semaphore stays open");
-        let error = || crate::WebshartError::Io(std::io::Error::other("S3 shard download failed"));
+        let length_error = |received| {
+            Error::other(format!(
+                "S3 shard length mismatch: expected {size} bytes, received {received}"
+            ))
+        };
         let options = GetOptions {
             if_match: etag.map(str::to_owned),
             ..Default::default()
@@ -143,30 +161,28 @@ impl Store {
         self.counts.downloads.fetch_add(1, Ordering::Relaxed);
         let mut stream = self
             .store
-            .get_opts(&path(key).map_err(|_| error())?, options)
+            .get_opts(
+                &path(key).map_err(|e| request_error(e, "Invalid S3 object path"))?,
+                options,
+            )
             .await
-            .map_err(|source| match source {
-                object_store::Error::Precondition { .. } => crate::WebshartError::Io(
-                    std::io::Error::other("S3 object changed during reading"),
-                ),
-                _ => error(),
-            })?
+            .map_err(|e| request_error(e, "S3 shard GET failed"))?
             .into_stream();
         let mut file = tokio::fs::File::create(target).await?;
         let mut written = 0u64;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| error())?;
+            let chunk = chunk.map_err(|e| request_error(e, "S3 shard response body failed"))?;
             written += chunk.len() as u64;
             self.counts
                 .download_bytes
                 .fetch_add(chunk.len() as u64, Ordering::Relaxed);
             if written > size {
-                return Err(error());
+                return Err(length_error(written).into());
             }
             file.write_all(&chunk).await?;
         }
         if written != size {
-            return Err(error());
+            return Err(length_error(written).into());
         }
         file.flush().await?;
         file.sync_all().await?;
