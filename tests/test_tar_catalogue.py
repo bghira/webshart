@@ -88,6 +88,8 @@ def test_catalogue_counts_before_reading_and_reopens_checkpoint(
 ):
     location = f"hf://datasets/{INDEX}@{IREV}/catalogue.json"
     ds = webshart.discover_dataset(SOURCE, metadata=location, subfolder="train")
+    assert webshart.discover_tar_catalogue(SOURCE, location)[1] == ["train/part.tar"]
+    assert webshart.discover_tar_catalogue(SOURCE, INDEX) is None
     assert ds.physical_row_count == 1
     assert ds.get_shard_info(0)["num_files"] == 2
     assert ds.get_stats()["shard_details"][0]["metadata_loaded"] is False

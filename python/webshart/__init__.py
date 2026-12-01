@@ -44,7 +44,7 @@ from .parquet import (
     ParquetSample,
     discover_parquet_dataset,
 )
-from .tar_catalogue import open_tar_catalogue, write_tar_catalogue
+from .tar_catalogue import discover_tar_catalogue, write_tar_catalogue
 from .url_images import URLImageError, URLImageOptions
 from .url_scan import scan_url_metadata
 from .upload_queue import upload_capture_queue
@@ -65,6 +65,7 @@ __all__ = [
     "DecodedJxlImage",
     "JxlDecodeError",
     "discover_dataset",
+    "discover_tar_catalogue",
     "write_tar_catalogue",
     "discover_paired_dataset",
     "PairedDataset",
@@ -439,10 +440,9 @@ def discover_dataset(
     if format != "tar" or parquet_options:
         raise ValueError("Use format='parquet' for Parquet-specific discovery options")
     hf_token = hf_token or os.environ.get("HF_TOKEN")
-    if metadata and str(metadata).endswith(".json") and (
-        str(metadata).startswith("hf://") or Path(metadata).is_file()
-    ):
-        return open_tar_catalogue(source, str(metadata), subfolder, hf_token)
+    catalogue = discover_tar_catalogue(source, metadata, subfolder=subfolder, hf_token=hf_token)
+    if catalogue is not None:
+        return catalogue[0]
     discovery = DatasetDiscovery(hf_token=hf_token, metadata_source=metadata)
 
     # Check if it's a local path

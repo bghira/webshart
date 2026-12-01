@@ -1,6 +1,7 @@
 """Publish TAR shard statistics and reopen the exact Hub source and index revisions."""
 
 import json
+import os
 import re
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -98,7 +99,16 @@ def write_tar_catalogue(
         draft.replace(destination)
 
 
-def open_tar_catalogue(source, location, subfolder, token):
+def discover_tar_catalogue(source, metadata, *, subfolder=None, hf_token=None):
+    """Return the dataset and ordered source paths for a catalogue, or None for ordinary TAR metadata."""
+    if not metadata:
+        return None
+    location = str(metadata)
+    if not location.endswith(".json") or not (
+        location.startswith("hf://") or Path(location).is_file()
+    ):
+        return None
+    token = hf_token or os.environ.get("HF_TOKEN")
     from huggingface_hub import HfApi, hf_hub_download, hf_hub_url
     from huggingface_hub.utils import validate_repo_id
 
@@ -169,6 +179,7 @@ def open_tar_catalogue(source, location, subfolder, token):
         )
     if not rows:
         raise ValueError("TAR catalogue has no shards")
-    return DatasetDiscovery(
+    dataset = DatasetDiscovery(
         hf_token=token, metadata_source=location
     )._from_tar_catalogue(source, rows, folder)
+    return dataset, [shard["path"] for shard in doc["shards"]]
