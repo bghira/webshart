@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 import threading
 from types import SimpleNamespace
 import sys
@@ -280,6 +281,56 @@ def test_projected_overlay_and_source_pin_after_restart(tmp_path, monkeypatch, k
         reopened.read_metadata_rows(0, [2], fields=fields)
 
 
+def test_pinned_companion_projects_columns_from_validated_physical_rows(tmp_path, monkeypatch):
+    import webshart.parquet as provider
+
+    source, metadata = tmp_path / "source", tmp_path / "metadata"
+    path = write_source(source)
+    write_metadata(metadata, path, [
+        {"source_row": 2, "caption_present": True, "prompt": "third"},
+        {"source_row": 0, "caption_present": False, "prompt": None},
+    ], kind="parquet")
+    reads, scans, snapshots = [], [], []
+    native = provider._ParquetFile
+
+    class ObservedCompanion:
+        def __init__(self, path, **options):
+            self.reader = native(path, **options)
+            snapshots.append(Path(path))
+
+        def info(self):
+            return self.reader.info()
+
+        def rows(self, *, columns):
+            scans.append(columns)
+            return self.reader.rows(columns=columns)
+
+        def rows_at(self, offsets, *, columns, parallel_reads):
+            reads.append((offsets, columns))
+            return self.reader.rows_at(offsets, columns=columns, parallel_reads=parallel_reads)
+
+    def open_reader(path, **options):
+        if Path(path).name == "companion.parquet":
+            return ObservedCompanion(path, **options)
+        return native(path, **options)
+
+    monkeypatch.setattr(provider, "_ParquetFile", open_reader)
+    dataset = webshart.discover_parquet_dataset(str(source), metadata=str(metadata))
+    presence = dataset.read_metadata_rows(0, [0, 1, 2], fields=["caption_present"])
+    assert [r.get("caption_present") for r in presence] == [False, None, True]
+    assert scans == [["source_row"]]
+    assert reads == [([1, 0], ["caption_present"])]
+    (metadata / "custom.parquet").write_bytes(b"changed after verification")
+    text = dataset.read_metadata_rows(0, [2, 1, 2], fields=["prompt"])
+    assert [r.get("prompt") for r in text] == ["third", None, "third"]
+    assert reads[-1] == ([0, 0], ["prompt"])
+    assert dataset.get_metadata(0, 2)["prompt"] == "third"
+    dataset.bind_source_revisions(None)
+    assert len(snapshots) == 1 and not snapshots[0].exists()
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        dataset.read_metadata_rows(0, [0], fields=["caption_present"])
+
+
 def test_pinned_replacement_index_reuses_validated_source_schema(tmp_path, monkeypatch):
     source, metadata = tmp_path / "source", tmp_path / "metadata"
     path = write_source(source)
@@ -426,9 +477,10 @@ def test_native_lists_of_objects_and_huggingface_image_structs(tmp_path):
         ([{"source_row": 0, "image": "not payload"}], "payload"),
     ],
 )
-def test_invalid_custom_metadata_is_rejected(tmp_path, rows, message):
+@pytest.mark.parametrize("kind", ["json", "parquet"])
+def test_invalid_custom_metadata_is_rejected(tmp_path, rows, message, kind):
     path = write_source(tmp_path / "source")
-    write_metadata(tmp_path / "metadata", path, rows)
+    write_metadata(tmp_path / "metadata", path, rows, kind=kind)
     dataset = webshart.discover_parquet_dataset(
         str(tmp_path / "source"), metadata=str(tmp_path / "metadata")
     )
@@ -436,9 +488,10 @@ def test_invalid_custom_metadata_is_rejected(tmp_path, rows, message):
         dataset.get_metadata(0, 0)
 
 
-def test_replace_metadata_requires_complete_coverage(tmp_path):
+@pytest.mark.parametrize("kind", ["json", "parquet"])
+def test_replace_metadata_requires_complete_coverage(tmp_path, kind):
     path = write_source(tmp_path / "source")
-    write_metadata(tmp_path / "metadata", path, [{"source_row": 0}], mode="replace")
+    write_metadata(tmp_path / "metadata", path, [{"source_row": 0}], mode="replace", kind=kind)
     dataset = webshart.discover_parquet_dataset(
         str(tmp_path / "source"), metadata=str(tmp_path / "metadata")
     )
@@ -540,6 +593,13 @@ def range_server(content, mode="range", *, auth=None):
         def do_GET(self):
             if auth is not None:
                 auth.append(self.headers.get("Authorization"))
+            if mode == "whole":
+                requests.append(self.headers.get("Range"))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+                return
             begin, end = self.headers["Range"].removeprefix("bytes=").split("-")
             begin, end = int(begin), int(end)
             requests.append((begin, end))
@@ -568,6 +628,22 @@ def range_server(content, mode="range", *, auth=None):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_pinned_hub_companion_download_feeds_multiple_column_projections(tmp_path, monkeypatch):
+    source, index = tmp_path / "source", tmp_path / "index"
+    path = write_source(source)
+    write_metadata(index, path, [{"source_row": 1, "width": 9, "note": "one"}], kind="parquet")
+    dataset = webshart.discover_parquet_dataset(str(source), metadata=str(index))
+    repository = dataset._metadata_repo
+    data = (index / "custom.parquet").read_bytes()
+    monkeypatch.setattr(repository, "local", False)
+    repository.files["custom.parquet"] = len(data)
+    with range_server(data, mode="whole") as (url, requests):
+        monkeypatch.setattr(repository, "location", lambda _: url)
+        assert dataset.read_metadata_rows(0, [1], fields=["width"])[0]["width"] == 9
+        assert dataset.read_metadata_rows(0, [1], fields=["note"])[0]["note"] == "one"
+    assert requests == [None]
 
 
 def test_remote_page_streaming_does_not_download_whole_column_chunk(tmp_path):
