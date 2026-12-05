@@ -264,8 +264,8 @@ class BucketDataLoader:
         return [*self.pending.get(key, ()), *additions[key]]
 
     def _prefill_shards(self, refs):
-        if not self.parquet or not refs:
-            return [shard for shard, _, _ in refs]
+        if not refs:
+            return []
         newest = max(self.group_start or 0, max(group for _, _, group in refs))
         return [shard for shard, _, group in refs if group == newest]
 
@@ -278,7 +278,9 @@ class BucketDataLoader:
             self.prefill.update(current)
             upcoming = self._prefill_shards(self._next_refs(size))
             self.prefill.update(chain(current, upcoming))
-            self.prefill.wait(current)
+            if self.parquet:
+                self.prefill.wait(current)
+            # Indexed TAR reads lease a cached member or fetch its byte range while prefill runs.
             samples = self._read_samples(refs, cache_payload=cache_payload)
         except BaseException:
             self.close()
