@@ -95,6 +95,7 @@ def test_prefill_tracks_physical_batch_shards_across_groups_and_resume(datasets,
             plans.append(self.plan)
 
         def wait(self, shards):
+            assert dataset_index == 1, "indexed TAR reads must not wait for a whole shard"
             assert set(shards) <= set(self.plan)
 
         def close(self):
@@ -119,14 +120,13 @@ def test_prefill_tracks_physical_batch_shards_across_groups_and_resume(datasets,
                 assert [bytes(x.data) for x in loader.next_batch()] == expected[i]
                 current = shards(expected[i])
                 following = shards(expected[i + 1]) if i + 1 < len(expected) else []
-                if dataset_index == 1:
-                    positions = {shard: slot for slot, shard in enumerate(loader.order)}
+                positions = {shard: slot for slot, shard in enumerate(loader.order)}
 
-                    def planned(shards):
-                        newest = max(loader.group_start or 0, max((positions[s] for s in shards), default=0))
-                        return [s for s in shards if positions[s] == newest]
+                def planned(shards):
+                    newest = max(loader.group_start or 0, max((positions[s] for s in shards), default=0))
+                    return [s for s in shards if positions[s] == newest]
 
-                    current, following = planned(current), planned(following)
+                current, following = planned(current), planned(following)
                 assert plans[-2] == list(dict.fromkeys(current + following))
                 assert plans[-1] == list(dict.fromkeys(following))
                 assert json.loads(json.dumps(loader.state_dict())) == checkpoints[i]
@@ -140,6 +140,30 @@ def test_prefill_tracks_physical_batch_shards_across_groups_and_resume(datasets,
             assert [s.data for s in loader.next_batch()] == [s.data for s in baseline.next_batch()]
             assert next(loader).data == next(baseline).data
             assert loader.state_dict() == baseline.state_dict()
+
+
+def test_tar_batch_can_finish_during_archive_download(datasets, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from webshart.parquet_prefill import BatchShardPrefill
+
+    started, release = Event(), Event()
+
+    def acquire(shard):
+        started.set()
+        assert release.wait(10)
+        return object()
+
+    ds = datasets[0]
+    with BatchShardPrefill(7, 100, 1, lambda _: 10, acquire) as prefill:
+        monkeypatch.setattr(type(ds), "batch_prefill", lambda self, max_bytes: prefill)
+        with webshart.BucketDataLoader(ds, batch_size=2, shard_batch_size=1) as loader, ThreadPoolExecutor(1) as pool:
+            batch = pool.submit(loader.next_batch)
+            try:
+                assert started.wait(5)
+                assert [bytes(sample.data) for sample in batch.result(timeout=5)] == [b"0-0", b"0-1"]
+            finally:
+                release.set()
 
 
 def test_batch_prefill_reserves_inflight_bytes_and_releases_retired_leases():
