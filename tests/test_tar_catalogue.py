@@ -154,3 +154,31 @@ def test_metadata_exports_preserve_catalogue_pins(catalogue, index_server, tmp_p
     loader = webshart.TarDataLoader(ds)
     with pytest.raises(ValueError, match="separate export"):
         loader.coalesce_caption_metadata()
+
+
+def test_nested_catalogue_keeps_identically_named_shards_separate(catalogue, index_server, tmp_path):
+    doc = json.loads(catalogue.read_bytes())
+    doc["subfolder"] = None
+    other = dict(doc["shards"][0], path="other/part.tar", index="other/part.json")
+    doc["shards"].append(other)
+    root = tmp_path / INDEX / IREV
+    (root / "other").mkdir()
+    (root / other["index"]).write_bytes((root / "train/part.json").read_bytes())
+    catalogue.write_text(json.dumps(doc))
+    for folder, data in (("train", b"redone"), ("other", b"blutwo")):
+        path = tmp_path / SOURCE / SREV / folder / "part.tar"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data)
+    ds = webshart.discover_dataset(SOURCE, metadata=str(catalogue))
+    ds.enable_shard_cache(str(tmp_path / "cache"), 1, 1)
+    loader = webshart.TarDataLoader(ds)
+    for i in (0, 1, 0):
+        lease = ds._prefill_acquire(i)
+        try:
+            assert bytes(loader.load_sample(i, 0, load_sidecars=False).data) == (b"red", b"blu")[i]
+        finally:
+            del lease
+    doc["shards"].append(other)
+    catalogue.write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match="duplicate"):
+        webshart.discover_dataset(SOURCE, metadata=str(catalogue))

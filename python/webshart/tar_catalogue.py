@@ -5,6 +5,7 @@ import os
 import re
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
+from urllib.parse import quote
 
 from ._webshart import DatasetDiscovery, _hub_request_token
 from .hub import retry_hub_read
@@ -63,10 +64,9 @@ def write_tar_catalogue(
         path = entry.rfilename
         if not path.startswith(prefix) or not path.endswith(".tar"):
             continue
-        name = PurePosixPath(path).name
-        if name in names:
-            raise ValueError(f"Duplicate TAR basename in catalogue: {name}")
-        names.add(name)
+        if path in names:
+            raise ValueError(f"Duplicate TAR path in catalogue: {path}")
+        names.add(path)
         index = str(PurePosixPath(path).with_suffix(".json"))
         cached = retry_hub_read(
             hf_hub_download,
@@ -147,11 +147,21 @@ def discover_tar_catalogue(source, metadata, *, subfolder=None, hf_token=None):
     folder = doc.get("subfolder")
     prefix = _relative_path(folder).rstrip("/") + "/" if folder else ""
     rows = []
+    paths = [_relative_path(shard["path"]) for shard in doc["shards"]]
+    nested_names = len({PurePosixPath(path).stem for path in paths}) != len(paths)
     names = set()
     for shard in doc["shards"]:
         tar = _relative_path(shard["path"])
         index = _relative_path(shard["index"])
         name = PurePosixPath(tar).stem
+        tar_url = hf_hub_url(source, tar, repo_type="dataset", revision=source_revision)
+        if nested_names:
+            # The payload cache uses the last URL component. Encode folder separators
+            # in the Hub filename so metadata and payload leases share a unique key.
+            encoded = quote(tar, safe="")
+            base = tar_url.removesuffix(quote(tar, safe="/"))
+            tar_url = base + encoded
+            name = encoded[:-4]
         if (
             not name
             or name in names
@@ -168,7 +178,7 @@ def discover_tar_catalogue(source, metadata, *, subfolder=None, hf_token=None):
         rows.append(
             (
                 name,
-                hf_hub_url(source, tar, repo_type="dataset", revision=source_revision),
+                tar_url,
                 hf_hub_url(
                     metadata, index, repo_type="dataset", revision=metadata_revision
                 ),
