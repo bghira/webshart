@@ -1,4 +1,5 @@
 // dataloader/shard_cache.rs
+use super::shard_retrieval_stats::{RetrievalReason, ShardRetrievalStats};
 use crate::digest_to_hex;
 use crate::error::{Result, WebshartError};
 use fs2::FileExt;
@@ -8,7 +9,7 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 use tokio::fs;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
@@ -62,6 +63,7 @@ pub struct ShardCache {
     shard_sizes: Arc<Mutex<HashMap<String, u64>>>,
     download_semaphore: Arc<Semaphore>,
     active_downloads: Arc<Mutex<HashMap<String, PathBuf>>>,
+    pub(crate) retrieval: Arc<ShardRetrievalStats>,
 }
 
 impl ShardCache {
@@ -75,6 +77,7 @@ impl ShardCache {
             shard_sizes: Arc::new(Mutex::new(HashMap::new())),
             download_semaphore: Arc::new(Semaphore::new(parallel_downloads)),
             active_downloads: Arc::new(Mutex::new(HashMap::new())),
+            retrieval: Arc::new(ShardRetrievalStats::default()),
         }
     }
 
@@ -135,7 +138,14 @@ impl ShardCache {
         token: Option<String>,
     ) -> Result<PathBuf> {
         let (path, _) = self
-            .ensure_cached(shard_name, remote_url, token, false)
+            .ensure_cached(
+                shard_name,
+                shard_name,
+                remote_url,
+                token,
+                false,
+                RetrievalReason::Prefill,
+            )
             .await?;
         Ok(path)
     }
@@ -146,8 +156,26 @@ impl ShardCache {
         remote_url: &str,
         token: Option<String>,
     ) -> Result<(PathBuf, ShardLockGuard)> {
+        self.cache_shard_for_reading_with_reason(
+            shard_name,
+            shard_name,
+            remote_url,
+            token,
+            RetrievalReason::Read,
+        )
+        .await
+    }
+
+    pub(crate) async fn cache_shard_for_reading_with_reason(
+        &self,
+        shard_name: &str,
+        label: &str,
+        remote_url: &str,
+        token: Option<String>,
+        reason: RetrievalReason,
+    ) -> Result<(PathBuf, ShardLockGuard)> {
         let (path, read_lock) = self
-            .ensure_cached(shard_name, remote_url, token, true)
+            .ensure_cached(shard_name, label, remote_url, token, true, reason)
             .await?;
         Ok((path, read_lock.expect("read lock requested")))
     }
@@ -155,20 +183,30 @@ impl ShardCache {
     async fn ensure_cached(
         &self,
         shard_name: &str,
+        label: &str,
         remote_url: &str,
         token: Option<String>,
         lock_for_reading: bool,
+        reason: RetrievalReason,
     ) -> Result<(PathBuf, Option<ShardLockGuard>)> {
-        self.ensure_cached_with(shard_name, lock_for_reading, |temp_path| async move {
-            self.download_shard_to_disk(remote_url, token, &temp_path)
-                .await
-        })
+        self.ensure_cached_with(
+            shard_name,
+            label,
+            reason,
+            lock_for_reading,
+            |temp_path| async move {
+                self.download_shard_to_disk(remote_url, token, &temp_path)
+                    .await
+            },
+        )
         .await
     }
 
     pub(crate) async fn ensure_cached_with<F, Fut>(
         &self,
         shard_name: &str,
+        label: &str,
+        reason: RetrievalReason,
         lock_for_reading: bool,
         fetch: F,
     ) -> Result<(PathBuf, Option<ShardLockGuard>)>
@@ -192,6 +230,7 @@ impl ShardCache {
 
         // Recheck after taking the cross-process download lock.
         if let Ok(read_lock) = self.lock_shard_for_reading(shard_name).await {
+            self.retrieval.lookup(reason, true);
             self.touch_shard(shard_name).await;
             return Ok((
                 cached_path,
@@ -203,6 +242,8 @@ impl ShardCache {
             ));
         }
 
+        self.retrieval.lookup(reason, false);
+        let started = Instant::now();
         let temp_path = self.temp_download_path(shard_name);
         self.active_downloads
             .lock()
@@ -221,6 +262,8 @@ impl ShardCache {
 
         match result {
             Ok(shard_size) => {
+                self.retrieval
+                    .download(shard_name, label, reason, shard_size, started.elapsed());
                 self.record_cached_shard(shard_name, shard_size);
                 // The download lock is still held, and evictors take that lock
                 // before the shard lock. This closes the commit-to-read gap.
@@ -232,6 +275,7 @@ impl ShardCache {
                 Ok((cached_path, read_lock))
             }
             Err(error) => {
+                self.retrieval.failure(reason);
                 let _ = fs::remove_file(&temp_path).await;
                 Err(error)
             }
@@ -354,6 +398,7 @@ impl ShardCache {
             let path = self.get_cached_shard_path(&shard.name);
             match fs::remove_file(&path).await {
                 Ok(()) => {
+                    self.retrieval.eviction(shard.size);
                     current_size = current_size.saturating_sub(shard.size);
                     let _ = fs::remove_file(self.access_path(&shard.name)).await;
                 }
@@ -648,6 +693,71 @@ mod tests {
             bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             2,
         )
+    }
+
+    #[tokio::test]
+    async fn retrieval_stats_separate_carry_downloads_from_hits_and_evictions() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = cache_with_byte_limit(directory.path(), 10);
+        cache.ensure_cache_dir().await.unwrap();
+        let fill = |destination| async move {
+            fs::write(destination, b"12345678").await?;
+            Ok(8)
+        };
+
+        cache
+            .ensure_cached_with(
+                "first.tar",
+                "nested/first.tar?query",
+                RetrievalReason::Prefill,
+                false,
+                fill,
+            )
+            .await
+            .unwrap();
+        cache
+            .ensure_cached_with(
+                "first.tar",
+                "first.tar",
+                RetrievalReason::Read,
+                false,
+                |_| async { panic!("a cache hit must not fetch the shard again") },
+            )
+            .await
+            .unwrap();
+        cache
+            .ensure_cached_with(
+                "second.tar",
+                "second.tar",
+                RetrievalReason::Prefill,
+                false,
+                fill,
+            )
+            .await
+            .unwrap();
+        cache
+            .ensure_cached_with(
+                "first.tar",
+                "nested/first.tar?query",
+                RetrievalReason::CarryOver,
+                false,
+                fill,
+            )
+            .await
+            .unwrap();
+
+        let snapshot = cache.retrieval.snapshot();
+        assert_eq!(snapshot["evictions"], 2);
+        assert_eq!(snapshot["evicted_bytes"], 16);
+        assert_eq!(snapshot["by_reason"]["read"]["hits"], 1);
+        assert_eq!(snapshot["by_reason"]["read"]["downloads"]["count"], 0);
+        assert_eq!(snapshot["by_reason"]["carry_over"]["misses"], 1);
+        assert_eq!(snapshot["by_reason"]["carry_over"]["downloads"]["count"], 1);
+        assert_eq!(snapshot["recent"][0]["name"], "first.tar");
+        assert_eq!(snapshot["recent"][0]["count"], 2);
+        assert_eq!(snapshot["recent"][0]["by_reason"]["prefill"], 1);
+        assert_eq!(snapshot["recent"][0]["by_reason"]["carry_over"], 1);
+        assert_eq!(snapshot["recent"].as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]

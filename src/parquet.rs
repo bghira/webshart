@@ -25,6 +25,7 @@ use tokio::runtime::Runtime;
 
 use crate::dataloader::file_loading::read_remote_range;
 use crate::dataloader::shard_cache::{ShardCache, ShardLockGuard};
+use crate::dataloader::shard_retrieval_stats::RetrievalReason;
 use crate::error::WebshartError;
 use crate::jxl::{decoded_to_python, is_jxl, JxlOptions};
 use crate::jxl_codec::Pixels;
@@ -221,6 +222,7 @@ async fn cached_shard(cache: &ShardCache, name: &str) -> crate::Result<Option<Lo
 struct CacheRead {
     cache: ShardCache,
     populate: bool,
+    reason: RetrievalReason,
     // Distinguish a cache miss already checked during this read from an unread source.
     local: Mutex<Option<Option<Arc<LocalShard>>>>,
 }
@@ -257,15 +259,17 @@ impl CacheRead {
             _ => return Ok(None),
         };
         if let Some(shard) = cached_shard(&self.cache, &name).await? {
+            self.cache.retrieval.lookup(self.reason, true);
             return Ok(Some(shard));
         }
         if !self.populate {
+            self.cache.retrieval.lookup(self.reason, false);
             return Ok(None);
         }
         let (path, guard) = if let Some((store, key, etag)) = s3 {
             let (path, guard) = self
                 .cache
-                .ensure_cached_with(&name, true, |target| async move {
+                .ensure_cached_with(&name, key, self.reason, true, |target| async move {
                     store
                         .download(key, source.size, etag.as_deref(), &target)
                         .await
@@ -274,7 +278,13 @@ impl CacheRead {
             (path, guard.expect("read lock requested"))
         } else {
             self.cache
-                .cache_shard_for_reading(&name, &source.path, source.token.clone())
+                .cache_shard_for_reading_with_reason(
+                    &name,
+                    &source.path,
+                    &source.path,
+                    source.token.clone(),
+                    self.reason,
+                )
                 .await?
         };
         Ok(Some(LocalShard {
@@ -304,6 +314,15 @@ struct RangeSource {
 
 impl RangeSource {
     fn new(source: Arc<Source>, cache: Option<ShardCache>, populate: bool) -> Self {
+        Self::with_reason(source, cache, populate, RetrievalReason::Read)
+    }
+
+    fn with_reason(
+        source: Arc<Source>,
+        cache: Option<ShardCache>,
+        populate: bool,
+        reason: RetrievalReason,
+    ) -> Self {
         let cacheable = source.remote
             || source
                 .s3
@@ -313,6 +332,7 @@ impl RangeSource {
             Arc::new(CacheRead {
                 cache,
                 populate,
+                reason,
                 local: Mutex::new(None),
             })
         });
@@ -847,6 +867,15 @@ impl PyParquetCache {
             Ok(Self { cache })
         })
     }
+
+    fn retrieval_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let snapshot = py.detach(|| self.cache.retrieval.snapshot());
+        Ok(pythonize::pythonize(py, &snapshot)?.unbind())
+    }
+
+    fn share_retrieval_stats(&mut self, source: &Self) {
+        self.cache.retrieval = source.cache.retrieval.clone();
+    }
     #[pyo3(signature = (identity, build=None))]
     fn repacked_shard(
         &self,
@@ -863,15 +892,21 @@ impl PyParquetCache {
                 let shard = if let Some(build) = build {
                     let (path, guard) = self
                         .cache
-                        .ensure_cached_with(&name, true, |dest| async move {
-                            tokio::task::spawn_blocking(move || {
-                                Python::attach(|py| build.call1(py, (&dest,)))
-                                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-                                Ok(std::fs::metadata(dest)?.len())
-                            })
-                            .await
-                            .map_err(std::io::Error::other)?
-                        })
+                        .ensure_cached_with(
+                            &name,
+                            &name,
+                            RetrievalReason::Repack,
+                            true,
+                            |dest| async move {
+                                tokio::task::spawn_blocking(move || {
+                                    Python::attach(|py| build.call1(py, (&dest,)))
+                                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                                    Ok(std::fs::metadata(dest)?.len())
+                                })
+                                .await
+                                .map_err(std::io::Error::other)?
+                            },
+                        )
                         .await?;
                     Some(LocalShard {
                         path,
@@ -1066,9 +1101,21 @@ impl PyParquetFile {
         })
     }
 
-    fn cache_shard(&self, py: Python<'_>, cache: &PyParquetCache) -> PyResult<PyParquetShardLease> {
+    #[pyo3(signature = (cache, *, reason="read"))]
+    fn cache_shard(
+        &self,
+        py: Python<'_>,
+        cache: &PyParquetCache,
+        reason: &str,
+    ) -> PyResult<PyParquetShardLease> {
+        let reason = RetrievalReason::parse(reason)?;
         py.detach(|| {
-            let ranges = RangeSource::new(self.source.clone(), Some(cache.cache.clone()), true);
+            let ranges = RangeSource::with_reason(
+                self.source.clone(),
+                Some(cache.cache.clone()),
+                true,
+                reason,
+            );
             let shard = ranges
                 .cache
                 .as_ref()

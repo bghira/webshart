@@ -235,6 +235,25 @@ Set `WEBSHART_XET_CONCURRENCY=1..64` before the first read to change that limit.
 `load_sample()` releases the Python GIL during I/O. Without a shard cache, only
 the requested sample ranges are reconstructed, not the entire archive.
 
+### Shard retrieval statistics
+
+Call `dataset.get_shard_retrieval_stats()` on a TAR or Parquet dataset with a
+source shard cache. It returns a snapshot without scanning disk or making a
+request. It returns `None` when there is no source shard cache.
+
+The snapshot includes hits, misses, failed fills, bytes and time spent filling
+the cache, and evictions. It separates normal reads and prefill from requests
+explicitly marked `carry_over` by an aspect-bucket scheduler. A miss can fall
+back to a range read, so it does not necessarily count as a whole-shard
+download. The recent list contains up to 16 distinct filled shards. Each entry
+shows its leaf name, last reason and duration, and full-session download counts
+by reason. Timings are summed across overlapping fills, not elapsed wall time.
+
+Separate readers have separate counters by default. An auxiliary reader can
+call `other_dataset.share_shard_retrieval_stats(dataset)` after enabling its
+own cache and before issuing requests, so it contributes to the same session
+without changing its download concurrency or leases.
+
 For large Hub shards, set `WEBSHART_XET_SHARD_SDK=1` to download whole files
 with the Hugging Face Rust Xet SDK. It manages its own chunk transfer concurrency.
 Webshart still controls shard prefetch, validates size and available SHA-256, and

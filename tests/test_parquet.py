@@ -593,7 +593,7 @@ def range_server(content, mode="range", *, auth=None):
         def do_GET(self):
             if auth is not None:
                 auth.append(self.headers.get("Authorization"))
-            if mode == "whole":
+            if mode == "whole" or (mode == "both" and "Range" not in self.headers):
                 requests.append(self.headers.get("Range"))
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(content)))
@@ -628,6 +628,34 @@ def range_server(content, mode="range", *, auth=None):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_retrieval_stats_keep_carry_download_counts_across_cache_readers(tmp_path):
+    from webshart._webshart import _ParquetCache
+
+    content = write_source(tmp_path / "source").read_bytes()
+    directory = str(tmp_path / "cache")
+    first = _ParquetCache(directory)
+    second = _ParquetCache(directory)
+    second.share_retrieval_stats(first)
+    with range_server(content, mode="both") as (url, requests):
+        reader = _ParquetFile(url + "?query=not-in-stats", size=len(content))
+        lease = reader.cache_shard(first, reason="prefill")
+        cached = Path(lease.path)
+        del lease
+        reader.cache_shard(second)
+        cached.unlink()
+        reader.cache_shard(second, reason="carry_over")
+
+    stats = first.retrieval_stats()
+    assert stats == second.retrieval_stats()
+    assert requests.count(None) == 2
+    assert stats["by_reason"]["read"]["hits"] == 1
+    assert stats["by_reason"]["carry_over"]["misses"] == 1
+    assert stats["by_reason"]["carry_over"]["downloads"]["count"] == 1
+    assert stats["recent"][0]["name"] == "part.parquet"
+    assert stats["recent"][0]["count"] == 2
+    assert stats["recent"][0]["by_reason"] == {"prefill": 1, "carry_over": 1}
 
 
 def test_pinned_hub_companion_download_feeds_multiple_column_projections(tmp_path, monkeypatch):

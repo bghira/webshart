@@ -82,6 +82,10 @@ class SequentialShardPrefill:
         self.thread = None
         self.ready_range = None
 
+    def acquire_with_reason(self, shard, reason):
+        """Acquire a physical shard with the scheduler's reason for requesting it."""
+        return self.acquire(shard, reason=reason)
+
     def shard_at(self, position):
         """Return the physical shard ID at a read-ahead position."""
         if not 0 <= position < self.count:

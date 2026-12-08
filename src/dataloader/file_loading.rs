@@ -1,4 +1,5 @@
 use super::shard_cache::ShardCache;
+use super::shard_retrieval_stats::RetrievalReason;
 use crate::{
     error::{Result, WebshartError},
     FileInfo,
@@ -49,10 +50,13 @@ pub(super) fn read_indexed_member(
         let name = tar_path.rsplit('/').next().unwrap_or(tar_path);
         match runtime.block_on(cache.lock_shard_for_reading(name)) {
             Ok(_lease) => {
+                cache.retrieval.lookup(RetrievalReason::Read, true);
                 runtime.block_on(cache.touch_shard(name));
                 return read_local_member(&cache.get_cached_shard_path(name), file_info);
             }
-            Err(WebshartError::CacheMiss(_)) => {}
+            Err(WebshartError::CacheMiss(_)) => {
+                cache.retrieval.lookup(RetrievalReason::Read, false)
+            }
             Err(error) => return Err(error),
         }
     }
