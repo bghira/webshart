@@ -733,16 +733,16 @@ class ParquetDataset:
         url = self._source_repo.location(self._shard(index)["path"])
         return json.dumps(["parquet-pages-v1", url, self._repack_columns], separators=(",", ":"))
 
-    def _prefill_shard(self, index):
+    def _prefill_shard(self, index, *, reason="prefill"):
         if self._repacked_cache is None:
-            return self._file(index, payload=True).cache_shard(self._shard_cache)
+            return self._file(index, payload=True).cache_shard(self._shard_cache, reason=reason)
         key = self._repack_key(index)
         ready = self._repacked_cache.repacked_shard(key)
         if ready is not None:
             return ready
         from .repack import _write_verified_shard
 
-        original = self._file(index, payload=True).cache_shard(self._shard_cache)
+        original = self._file(index, payload=True).cache_shard(self._shard_cache, reason=reason)
         return self._repacked_cache.repacked_shard(
             key, lambda destination: _write_verified_shard(original.path, destination, self._repack_columns)
         )
@@ -788,6 +788,16 @@ class ParquetDataset:
         return (
             self._source_repo.s3.io_stats() if self._source_repo.s3 is not None else {}
         )
+
+    def get_shard_retrieval_stats(self):
+        """Return counters for this session's physical source shard cache."""
+        return self._shard_cache.retrieval_stats() if self._shard_cache is not None else None
+
+    def share_shard_retrieval_stats(self, source):
+        """Share counters with another reader, without sharing its cache scheduling."""
+        if self._shard_cache is None or source._shard_cache is None:
+            raise ValueError("Enable both shard caches first")
+        self._shard_cache.share_retrieval_stats(source._shard_cache)
 
     @property
     def num_shards(self) -> int:

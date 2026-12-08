@@ -298,6 +298,7 @@ mod config;
 mod entry_types;
 pub(crate) mod file_loading;
 pub mod shard_cache;
+pub(crate) mod shard_retrieval_stats;
 use crate::impl_batch_iterator;
 use crate::metadata::ensure_shard_metadata_with_retry;
 use aspect_buckets::{calculate_bucket_key, BucketKeyType};

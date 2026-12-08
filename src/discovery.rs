@@ -1,4 +1,5 @@
 use crate::dataloader::shard_cache::ShardCache;
+use crate::dataloader::shard_retrieval_stats::RetrievalReason;
 use crate::error::{Result, WebshartError};
 use crate::metadata::ShardMetadata;
 use crate::metadata_resolver::MetadataResolver;
@@ -1728,7 +1729,9 @@ impl PyDiscoveredDataset {
         Ok(py.detach(|| self.inner.shard_metadata_summary(index))?.size)
     }
 
-    fn _prefill_acquire(&self, py: Python, index: usize) -> PyResult<TarShardLease> {
+    #[pyo3(signature = (index, *, reason="prefill"))]
+    fn _prefill_acquire(&self, py: Python, index: usize, reason: &str) -> PyResult<TarShardLease> {
+        let reason = RetrievalReason::parse(reason)?;
         let cache =
             self.inner.shard_cache.as_ref().ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err("Enable a shard cache first")
@@ -1741,11 +1744,15 @@ impl PyDiscoveredDataset {
         let path = &shard.tar_path;
         let name = path.rsplit('/').next().unwrap_or(path);
         let (_, guard) = py.detach(|| {
-            self.inner.runtime.block_on(cache.cache_shard_for_reading(
-                name,
-                path,
-                self.inner.get_hf_token(),
-            ))
+            self.inner
+                .runtime
+                .block_on(cache.cache_shard_for_reading_with_reason(
+                    name,
+                    name,
+                    path,
+                    self.inner.get_hf_token(),
+                    reason,
+                ))
         })?;
         Ok(TarShardLease { _guard: guard })
     }
@@ -1822,6 +1829,25 @@ impl PyDiscoveredDataset {
             }
             Ok(dict.into())
         })
+    }
+
+    fn get_shard_retrieval_stats(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.inner
+            .shard_cache
+            .as_ref()
+            .map(|cache| {
+                let snapshot = py.detach(|| cache.retrieval.snapshot());
+                Ok(pythonize::pythonize(py, &snapshot)?.unbind())
+            })
+            .transpose()
+    }
+
+    fn share_shard_retrieval_stats(&mut self, source: &Self) -> PyResult<()> {
+        let missing = || pyo3::exceptions::PyValueError::new_err("Enable both shard caches first");
+        let source = source.inner.shard_cache.as_ref().ok_or_else(missing)?;
+        let target = self.inner.shard_cache.as_mut().ok_or_else(missing)?;
+        Arc::make_mut(target).retrieval = source.retrieval.clone();
+        Ok(())
     }
 
     fn get_shard_file_count(&mut self, shard_index: usize) -> PyResult<usize> {
