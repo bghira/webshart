@@ -158,6 +158,36 @@ sequentially. The same seed and dataset shard order reproduce the permutation in
 the same Webshart version. Set `start_shard_position` to resume at a shard
 boundary in that permutation.
 
+## Planning disk use
+
+Use a capture descriptor, a cached capture SQLite catalogue, or a published list of
+shards with sizes and row counts. Planning reads metadata only. A remote capture
+requires downloading its files manifest. An open `ParquetDataset` also exposes
+`dataset.disk_inventory()`.
+
+```python
+from webshart import DiskInventory
+
+inventory = DiskInventory.from_capture_manifest("s3://my-bucket", "dataset.json")
+for full in (False, True):
+    plan = inventory.plan_disk_use(
+        batch_size=8, ranks=4, buckets=16, full_index=full,
+        # Example consumer-specific serialization costs in bytes per row.
+        transform_bytes_per_row=192,
+        membership_bytes_per_row=440 if full else 0,
+    )
+    print(plan.window_shards, plan.parallel_downloads, plan.peak_bytes)
+```
+
+The low-disk plan aims for one microbatch per bucket and budgets two windows
+of shards and transforms. The full plan retains transforms for every row and
+budgets four windows of payloads. Both use the largest shard for each slot
+and reserve room for simultaneous downloads. Supply `window_shards` to keep
+a fixed sampler width and `remote=False` for local payloads. Bucket imbalance
+and filtering may require more shards. These are estimates per cache directory.
+Apply limits to the reader and transform cache separately. The planner does
+not change existing caches or sampler state.
+
 ## Native transform cache
 
 `TransformCache` stores caller-computed transform values in local SQLite files

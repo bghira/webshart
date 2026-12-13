@@ -182,3 +182,10 @@ def test_nested_catalogue_keeps_identically_named_shards_separate(catalogue, ind
     catalogue.write_text(json.dumps(doc))
     with pytest.raises(ValueError, match="duplicate"):
         webshart.discover_dataset(SOURCE, metadata=str(catalogue))
+
+
+def test_disk_inventory_includes_the_published_sidecar(catalogue):
+    doc = json.loads(catalogue.read_text())
+    inventory = webshart.DiskInventory.from_shards(doc["shards"])
+    assert inventory.rows == 1
+    assert inventory.companion_bytes == (catalogue.parent / "train/part.json").stat().st_size

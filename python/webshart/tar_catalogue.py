@@ -85,6 +85,7 @@ def write_tar_catalogue(
             {
                 "path": path,
                 "index": index,
+                "index_bytes": Path(cached).stat().st_size,
                 "num_files": files,
                 "num_rows": rows,
                 "size": size,
