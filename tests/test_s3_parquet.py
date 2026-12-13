@@ -1071,3 +1071,19 @@ def test_remote_bucket_plan_matches_uncached_order_at_resume(tmp_path):
         with open_loader("first-rank", 2 * len(contents)) as resumed:
             resumed.load_state_dict(state)
             assert [[(s.path, s.data) for s in batch] for batch in resumed.iter_batches()] == expected[1:]
+
+
+def test_disk_inventory_reads_only_signed_manifest_objects(tmp_path):
+    from webshart import DiskInventory
+
+    objects = capture(tmp_path)
+    with s3_server(objects) as (options, calls, _):
+        inventory = DiskInventory.from_capture_manifest(
+            "s3://test-bucket", "combined/dataset.json", s3_options=options
+        )
+        assert inventory.rows == 4
+        assert inventory.largest_shard_bytes == len(objects["parts/part.parquet"])
+        assert {key for _, key, _ in calls} == {
+            "combined/dataset.json",
+            "catalog/manifest.jsonl",
+        }

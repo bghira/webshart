@@ -705,6 +705,14 @@ class ParquetDataset:
                 record.pop("sha256", None)
             fingerprint.update(json.dumps(record, sort_keys=True).encode())
 
+    def disk_inventory(self):
+        """Use published sizes and row counts only, never open a payload shard."""
+        from .disk import DiskInventory
+
+        if isinstance(self._shards, _CaptureCatalogue):
+            return DiskInventory._from_connection(self._shards.connection)
+        return DiskInventory.from_shards(self._shards)
+
     def enable_shard_cache(
         self, location: str, cache_limit_gb: float = 25.0, parallel_downloads: int = 4
     ):

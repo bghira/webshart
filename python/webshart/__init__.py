@@ -44,12 +44,15 @@ from .parquet import (
     ParquetSample,
     discover_parquet_dataset,
 )
+from .disk import CachePlan, DiskInventory
 from .tar_catalogue import discover_tar_catalogue, write_tar_catalogue
 from .url_images import URLImageError, URLImageOptions
 from .url_scan import scan_url_metadata
 from .upload_queue import upload_capture_queue
 
 __all__ = [
+    "CachePlan",
+    "DiskInventory",
     "URLImageError",
     "URLImageOptions",
     "scan_url_metadata",
