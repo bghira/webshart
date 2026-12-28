@@ -1,4 +1,4 @@
-<img width="1530" height="492" alt="image" src="https://github.com/user-attachments/assets/ebf0d101-eae7-4908-bb73-a264bf89a479" />
+<img width="1530" height="492" alt="image" src="https://github.com/user-attachments/assets/99151a2e-b010-4a7f-be04-9172253c25ab" />
 
 Fast dataloader and conversion utility for webdataset tar shards. Rust core with Python bindings.
 
