@@ -503,6 +503,14 @@ export, then upload those JSON files separately. This also works for local
 datasets when an export is preferred. The dataset uses the exported indexes
 afterward, and tar files stay at their original locations.
 
+### Sharing a metadata cache
+
+One cache root can serve multiple indexes for the same TAR dataset. Each
+combination of source, subfolder, metadata location and catalogue digest gets
+its own directory. The first read rebuilds older unscoped caches. If an index
+changes in place at the same location, clear its cached metadata before reuse.
+TAR downloads can still be shared.
+
 ### Coalescing caption metadata
 
 To avoid repeated `.txt` range reads, fold all sidecar captions into standard

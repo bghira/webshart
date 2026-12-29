@@ -265,7 +265,7 @@ impl DiscoveredDataset {
         }
 
         // Create a subdirectory for this dataset
-        let dataset_cache = cache_path.join(self.get_cache_key());
+        let dataset_cache = cache_path.join(self.get_cache_key()?);
         if !dataset_cache.exists() {
             fs::create_dir_all(&dataset_cache)?;
         }
@@ -309,18 +309,47 @@ impl DiscoveredDataset {
         Ok(())
     }
 
-    /// Generate a cache key for this dataset
-    fn get_cache_key(&self) -> String {
-        let mut key = self.name.replace('/', "_");
-        if let Some(subfolder) = &self.subfolder {
-            key.push_str("__");
-            key.push_str(&subfolder.replace('/', "_"));
-        }
-        if let Some(digest) = &self.catalogue_digest {
-            key.push_str("__");
-            key.push_str(digest);
-        }
-        key
+    /// An index can select different members of the very same TAR. Never read
+    /// legacy cache directories whose provenance cannot be determined.
+    fn get_cache_key(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+
+        // Relative local paths in different working directories may share a
+        // cache root. Preserve remote repository names and URL prefixes verbatim.
+        let local_identity = |path: &str| {
+            fs::canonicalize(path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| path.to_owned())
+        };
+        let source = if self.is_remote {
+            self.name.clone()
+        } else {
+            local_identity(&self.name)
+        };
+        let metadata = self.metadata_source.as_deref().map(|value| {
+            if value.starts_with("http") {
+                value.to_owned()
+            } else {
+                local_identity(value)
+            }
+        });
+        let identity = serde_json::to_vec(&(
+            self.is_remote,
+            &source,
+            &self.subfolder,
+            metadata,
+            &self.catalogue_digest,
+        ))?;
+        let digest = crate::digest_to_hex(Sha256::digest(identity));
+        let label: String = Path::new(&source)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("dataset")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(48)
+            .collect();
+        Ok(format!("metadata-v2-{label}-{digest}"))
     }
 
     /// Get cached metadata path for a shard

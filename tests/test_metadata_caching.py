@@ -387,3 +387,36 @@ class TestMetadataCachingPythonAPI:
 
         # Print summary. It'll just hang if the cache isn't working.
         dataset.print_summary(detailed=True)
+
+
+@pytest.mark.parametrize("preload", [0, 1])
+def test_metadata_cache_isolates_selections_and_ignores_legacy_cache(tmp_path, preload):
+    from webshart import discover_dataset
+
+    source = tmp_path / "train"
+    source.mkdir()
+    (source / "part-0000.tar").write_bytes(b"ab")
+    cache = tmp_path / "cache"
+
+    def write_index(folder, member):
+        folder.mkdir(parents=True, exist_ok=True)
+        index = {"filesize": 2, "files": {member: {"offset": 0, "length": 1}}}
+        (folder / "part-0000.json").write_text(json.dumps(index))
+
+    # Same member count, different keys. A length check cannot catch this.
+    first = tmp_path / "index" / "a"
+    second = tmp_path / "index_a"
+    write_index(source, "inline.webp")
+    write_index(first, "first.webp")
+    write_index(second, "second.webp")
+    write_index(cache / str(source).replace("/", "_"), "stale.webp")
+
+    def read(folder, expected):
+        dataset = discover_dataset(str(source), metadata=str(folder) if folder else None)
+        dataset.enable_metadata_cache(str(cache), init_shard_count=preload)
+        assert dataset.list_samples_in_shard(0) == [expected]
+        return dataset.get_cache_stats()["cache_location"]
+
+    locations = [read(first, "first.webp"), read(second, "second.webp"), read(None, "inline.webp")]
+    assert len(set(locations)) == 3
+    assert read(first, "first.webp") == locations[0]
